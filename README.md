@@ -1,0 +1,72 @@
+# spine2stl
+
+Turns a spine CT into separate, watertight, 3D-printable vertebrae.
+
+**For education and simulation only.** Not a medical device; not for diagnosis, surgical planning or intraoperative use.
+
+![The window after a run](docs/gui_screenshot.png)
+
+![Example result, T6 to T10](docs/example_T6-T10.png)
+
+## Install
+
+Python 3.10 or newer. For an NVIDIA GPU on Windows, install PyTorch with CUDA from pytorch.org first.
+
+```
+python -m venv venv
+venv\Scripts\activate          (Mac/Linux: source venv/bin/activate)
+pip install -r requirements.txt
+```
+
+## Use the window
+
+```
+python spine2stl_gui.py
+```
+
+Choose the scan, the series and the vertebrae, then press **Create models**. When it finishes, the CT with outlines opens for checking, and **View in 3D** shows the models. Keep `spine2stl_gui.py` and `spine2stl.py` in the same folder. On Linux, Tk may need installing first (`sudo apt install python3-tk`).
+
+## Use the command line
+
+```
+python spine2stl.py my_dicom_folder -o out --levels L1-L5
+python spine2stl.py my_dicom_folder -o out --levels L3-S --fused
+python spine2stl.py my_dicom_folder -o out --levels L1-L5 --reuse --threshold 120
+```
+
+The first run downloads the AI model. `--reuse` skips the AI step, so trying other settings is quick.
+
+| Output | Purpose |
+|---|---|
+| `L1.stl`, `L2.stl`, ... | One vertebra each, in mm, sharing one coordinate system |
+| `spine_fused.stl` | One piece joined through the discs (`--fused`) |
+| `qc.png` | CT with outlines. **Check this before printing.** |
+| `preview.glb` | Coloured 3D view |
+| `labels.nii.gz`, `report.json` | Label map, centroids and sizes, for other software. C1=1 ... C7=7, T1=8 ... T12=19, L1=20 ... L5=24, S=25 |
+| `ai_labels.nii.gz` | Unrefined AI result, used by `--reuse` |
+
+## If the result looks wrong
+
+| Problem | Try |
+|---|---|
+| Holes or missing thin bone (osteoporosis) | `--threshold 100` |
+| Surface too fat, or facets merging in `--fused` | `--threshold 200` or `--grow 0.8` |
+| Stepped surface | A thinner-slice reconstruction (1 mm or less); `--smooth 0.8` hides some of it |
+| Wrong series picked | `--series` with an ID from the printed list |
+| Slow without a GPU | `--fast` (rougher) |
+| Out of memory | Fewer levels, or `--voxel 0.8` |
+
+## Limits
+
+- Expect errors with metal, fusion, severe deformity, tumour, fracture and transitional anatomy (L6, T13). Fix these by hand, for example in 3D Slicer.
+- Coordinates are LPS (DICOM convention). Software that expects RAS needs X and Y negated together, never one alone, which would mirror the patient.
+- Everything runs locally. TotalSegmentator's usage statistics, on by default, are switched off by this script. The internet is needed only to download the model.
+- The outputs still come from a patient: use anonymised scans, with the approvals your institution requires.
+
+## Credits
+
+Cite TotalSegmentator (Wasserthal et al., Radiology: Artificial Intelligence, 2023) and nnU-Net (Isensee et al., Nature Methods, 2021). Only their openly licensed (Apache-2.0) tasks `total` and `vertebrae_body` are used.
+
+## Licence
+
+GPL-3.0, see [LICENSE](LICENSE).

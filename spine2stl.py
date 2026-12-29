@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""spine2stl: spine CT -> separately labelled, 3D-printable vertebrae.
+
+    python spine2stl.py my_dicom_folder -o out --levels L1-L5
+    python spine2stl.py scan.nii.gz     -o out --levels T12-S --fused
+
+Steps
+  1. Load a DICOM folder or a NIfTI/NRRD file.
+  2. Label the vertebrae with TotalSegmentator (runs locally, `total` task).
+  3. Sharpen the edges: the AI mask says WHICH vertebra, the CT says WHERE bone ends.
+  4. Write one watertight STL per vertebra, a label map, a 3D preview and a QC image.
+
+FOR EDUCATION AND SIMULATION ONLY. Not a medical device. Not for diagnosis,
+surgical planning or intraoperative use.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import SimpleITK as sitk
+import trimesh
+from scipy import ndimage as ndi
+from skimage.measure import marching_cubes
+
+LEVELS = ([f"C{i}" for i in range(1, 8)] + [f"T{i}" for i in range(1, 13)]
+          + [f"L{i}" for i in range(1, 6)] + ["S"])
+LABEL_ID = {name: i + 1 for i, name in enumerate(LEVELS)}  # C1=1 ... L5=24, S=25
+TEMP_PREFIX = "_tmp_spine2stl_"
+DISC_ID = 100
+HIP_ID = 101  # never exported; stops the sacrum growing into the ilium
+
+
+class UserError(Exception):
+    """A problem the user can fix; shown without a traceback."""
+
+
+@dataclass
+class Settings:
+    threshold: float = 150.0   # HU above which a voxel counts as bone
+    grow: float = 1.5          # mm the surface may move outwards from the AI mask
+    core: float = 1.0          # mm the surface may move inwards from the AI mask
+    voxel: float = 0.6         # mm, isotropic working resolution
+    smooth: float = 0.5        # mm, Gaussian sigma applied before meshing
+    refine: bool = True
+
+
+# ------------------------------------------------------------------ input ---
+def parse_levels(text: str) -> list[str]:
+    """'L1-L5', 'T12-S', 'C1,C2,L4' or 'all' -> ordered list of level names."""
+    if text.strip().lower() == "all":
+        return list(LEVELS)
+
+    def canonical(token: str) -> str:
+        token = token.strip().upper()
+        token = "S" if token in {"S", "S1", "SACRUM"} else token
+        if token not in LABEL_ID:
+            raise UserError(f"Unknown level '{token}'. Use C1-C7, T1-T12, L1-L5 or S.")
+        return token
+
+    chosen: set[str] = set()
+    for part in text.split(","):
+        ends = [canonical(t) for t in re.split(r"[-:]", part)]
+        if len(ends) > 2:
+            raise UserError(f"Cannot read the level range '{part}'.")
+        a, b = sorted(LEVELS.index(e) for e in (ends[0], ends[-1]))
+        chosen.update(LEVELS[a:b + 1])
+    return [level for level in LEVELS if level in chosen]
+
+
+def load_ct(path: Path, series_id: str | None = None) -> sitk.Image:
+    """Read a CT from a DICOM folder (searched recursively) or an image file."""
+    if not path.exists():
+        raise UserError(f"Input not found: {path}")
+    if path.is_file():
+        image = sitk.ReadImage(str(path))
+    else:
+        image = _load_dicom(path, series_id)
+    if image.GetDimension() != 3 or min(image.GetSize()) < 8:
+        raise UserError(f"Need a 3D CT volume, got size {image.GetSize()}.")
+    image = sitk.Cast(image, sitk.sitkFloat32)
+    lowest = float(sitk.GetArrayViewFromImage(image).min())
+    if lowest > -200:
+        print(f"WARNING: the lowest value is {lowest:.0f}. A CT in Hounsfield units "
+              "should contain air near -1000. Is this really a CT?")
+    if max(image.GetSpacing()) > 2.0:
+        print(f"WARNING: voxel spacing {tuple(round(s, 2) for s in image.GetSpacing())} mm "
+              "is coarse. Prints will look stepped; 1 mm slices or thinner are best.")
+    return image
+
+
+def find_ct_series(folder: Path) -> list[dict]:
+    """All CT series under a folder, largest first."""
+    reader = sitk.ImageSeriesReader()
+    found: dict[str, tuple[str, ...]] = {}
+    sitk.ProcessObject.SetGlobalWarningDisplay(False)  # "no series" for parent folders
+    for directory in [folder, *(p for p in folder.rglob("*") if p.is_dir())]:
+        for sid in reader.GetGDCMSeriesIDs(str(directory)) or ():
+            files = reader.GetGDCMSeriesFileNames(str(directory), sid)
+            if len(files) > len(found.get(sid, ())):
+                found[sid] = files
+    sitk.ProcessObject.SetGlobalWarningDisplay(True)
+    if not found:
+        raise UserError(f"No DICOM series found in {folder}")
+
+    def tag(sid: str, key: str) -> str:
+        info = sitk.ImageFileReader()
+        info.SetFileName(found[sid][0])
+        info.ReadImageInformation()
+        return info.GetMetaData(key).strip() if info.HasMetaDataKey(key) else ""
+
+    ct = {sid: files for sid, files in found.items() if tag(sid, "0008|0060") == "CT"}
+    if not ct:
+        raise UserError("DICOM files were found, but none of them is a CT series.")
+    series = [{"id": sid, "slices": len(files), "thickness": tag(sid, "0018|0050"),
+               "description": tag(sid, "0008|103e"), "files": files}
+              for sid, files in ct.items()]
+    return sorted(series, key=lambda s: -s["slices"])
+
+
+def _load_dicom(folder: Path, series_id: str | None) -> sitk.Image:
+    series = find_ct_series(folder)
+    print("CT series found (choose another with --series):")
+    for s in series:
+        print(f"  {s['slices']:5d} slices  {s['thickness'] or '?':>5} mm  "
+              f"{s['description'] or '(no description)'}  {s['id']}")
+    chosen = next((s for s in series if s["id"] == series_id), None) if series_id else series[0]
+    if chosen is None:
+        raise UserError(f"Series {series_id} is not in this folder.")
+    reader = sitk.ImageSeriesReader()
+    reader.SetFileNames(chosen["files"])
+    return reader.Execute()
+
+
+# ----------------------------------------------------------- segmentation ---
+def segment(ct: sitk.Image, levels: list[str], out: Path, *, fast: bool,
+            device: str, discs: bool) -> sitk.Image:
+    """Run TotalSegmentator and return a label map that uses LABEL_ID."""
+    from totalsegmentator.config import set_config_key, setup_totalseg
+    from totalsegmentator.map_to_binary import class_map
+    from totalsegmentator.python_api import totalsegmentator
+
+    # TotalSegmentator reports anonymous usage statistics by default. Turn it off.
+    setup_totalseg()
+    set_config_key("send_usage_stats", False)
+
+    # Neighbours are segmented too, so touching facets are split in the right place.
+    wanted: set[str] = set()
+    for level in levels:
+        i = LEVELS.index(level)
+        wanted.update(LEVELS[max(0, i - 1):i + 2])
+    names: dict[str, int] = {}
+    for level in LEVELS:
+        if level not in wanted:
+            continue
+        if level == "S":
+            names.update({"sacrum": LABEL_ID["S"], "vertebrae_S1": LABEL_ID["S"]})
+        else:
+            names[f"vertebrae_{level}"] = LABEL_ID[level]
+    if "S" in levels:
+        names.update({"hip_left": HIP_ID, "hip_right": HIP_ID})
+
+    labels = np.zeros(ct.GetSize()[::-1], np.uint8)
+    # The scan copy lives in a private folder that is removed even if the AI step fails.
+    with tempfile.TemporaryDirectory(prefix=TEMP_PREFIX, dir=out) as temp:
+        ct_file = Path(temp) / "ct.nii.gz"
+        sitk.WriteImage(ct, str(ct_file))
+
+        def run(task: str, **kwargs) -> np.ndarray:
+            raw = Path(temp) / f"{task}.nii.gz"
+            totalsegmentator(ct_file, raw, ml=True, task=task, device=device,
+                             quiet=True, **kwargs)
+            image = sitk.ReadImage(str(raw))
+            if image.GetSize() != ct.GetSize():
+                raise RuntimeError("TotalSegmentator returned a different image grid.")
+            return sitk.GetArrayFromImage(image)
+
+        raw = run("total", roi_subset=list(names), fast=fast)
+        for index, name in class_map["total"].items():
+            if name in names:
+                labels[raw == index] = names[name]
+        if discs:
+            raw = run("vertebrae_body")
+            index = next(k for k, v in class_map["vertebrae_body"].items()
+                         if v == "intervertebral_discs")
+            labels[(raw == index) & (labels == 0)] = DISC_ID
+    result = sitk.GetImageFromArray(labels)
+    result.CopyInformation(ct)
+    return result
+
+
+# --------------------------------------------------------------- geometry ---
+def make_grid(labels: sitk.Image, ids: list[int], voxel: float, margin: float) -> sitk.Image:
+    """Isotropic, axis-aligned (LPS) grid enclosing the given labels."""
+    stats = sitk.LabelShapeStatisticsImageFilter()
+    stats.Execute(labels)
+    corners = []
+    for i in ids:
+        x, y, z, sx, sy, sz = stats.GetBoundingBox(i)
+        corners += [labels.TransformContinuousIndexToPhysicalPoint(
+                        (x - .5 + a * sx, y - .5 + b * sy, z - .5 + c * sz))
+                    for a in (0, 1) for b in (0, 1) for c in (0, 1)]
+    low = np.min(corners, axis=0) - margin
+    high = np.max(corners, axis=0) + margin
+    size = np.ceil((high - low) / voxel).astype(int) + 1
+    grid = sitk.Image([int(s) for s in size], sitk.sitkUInt8)
+    grid.SetOrigin([float(v) for v in low])
+    grid.SetSpacing([voxel] * 3)
+    return grid
+
+
+def resample(image: sitk.Image, grid: sitk.Image, default: float) -> np.ndarray:
+    return sitk.GetArrayFromImage(sitk.Resample(
+        image, grid, sitk.Transform(), sitk.sitkLinear, default, sitk.sitkFloat32))
+
+
+def binary(labels: sitk.Image, ids: list[int]) -> sitk.Image:
+    array = np.isin(sitk.GetArrayViewFromImage(labels), ids).astype(np.float32)
+    image = sitk.GetImageFromArray(array)
+    image.CopyInformation(labels)
+    return image
+
+
+def largest_component(mask: np.ndarray) -> np.ndarray:
+    parts, n = ndi.label(mask)
+    if n <= 1:
+        return mask
+    sizes = np.bincount(parts.ravel())
+    sizes[0] = 0
+    return parts == sizes.argmax()
+
+
+def close_mask(mask: np.ndarray, radius: float) -> np.ndarray:
+    """Morphological closing with a ball (radius in voxels), via distance maps."""
+    pad = int(np.ceil(radius)) + 1
+    padded = np.pad(mask, pad)
+    dilated = ndi.distance_transform_edt(~padded) <= radius
+    closed = ndi.distance_transform_edt(dilated) > radius
+    return (closed | padded)[(slice(pad, -pad),) * 3]
+
+
+def extract_vertebra(ct: sitk.Image, labels: sitk.Image, label: int,
+                     cfg: Settings) -> tuple[np.ndarray, sitk.Image]:
+    """Sharpened binary mask of one vertebra, on its own isotropic grid."""
+    grid = make_grid(labels, [label], cfg.voxel, margin=cfg.grow + 4 * cfg.voxel)
+    own = resample(binary(labels, [label]), grid, 0.0) > 0.5
+    own = largest_component(own)
+    if not own.any():
+        return own, grid
+    # Discs are not competitors: the CT threshold already separates them from bone.
+    present = np.unique(sitk.GetArrayViewFromImage(labels))
+    rivals = [int(i) for i in present if i not in (0, label, DISC_ID)]
+    other = resample(binary(labels, rivals), grid, 0.0) > 0.5 if rivals else np.zeros_like(own)
+
+    distance_own = ndi.distance_transform_edt(~own, sampling=cfg.voxel)
+    mine = (distance_own < ndi.distance_transform_edt(~other, sampling=cfg.voxel)
+            if other.any() else np.ones_like(own))
+    mask = own
+    if cfg.refine:
+        hu = resample(ct, grid, -1000.0)
+        depth = ndi.distance_transform_edt(own, sampling=cfg.voxel)
+        mask = ((distance_own <= cfg.grow) & (hu > cfg.threshold)) | (depth > cfg.core)
+    # Close pores, then fill sealed marrow cavities. The canal stays open.
+    mask = ndi.binary_fill_holes(close_mask(mask & mine, 1.0 / cfg.voxel) & mine)
+    return largest_component(mask), grid
+
+
+def to_mesh(mask: np.ndarray, grid: sitk.Image, smooth: float) -> trimesh.Trimesh:
+    """Watertight mesh in patient coordinates (mm, LPS)."""
+    voxel = grid.GetSpacing()[0]
+    pad = 4
+    field = ndi.gaussian_filter(np.pad(mask, pad).astype(np.float32), smooth / voxel)
+    vertices, faces, _, _ = marching_cubes(field, 0.5)
+    vertices = (vertices[:, ::-1] - pad) * voxel + np.asarray(grid.GetOrigin())  # zyx -> xyz
+    mesh = trimesh.Trimesh(vertices, faces, process=True)
+    parts = mesh.split(only_watertight=False)
+    if len(parts) > 1:  # drop specks that smoothing pinched off
+        mesh = max(parts, key=lambda m: len(m.faces))
+    trimesh.smoothing.filter_taubin(mesh, iterations=10)
+    if mesh.volume < 0:
+        mesh.invert()
+    return mesh
+
+
+def paste(target: np.ndarray, target_grid: sitk.Image, mask: np.ndarray,
+          grid: sitk.Image, value: int) -> None:
+    image = sitk.GetImageFromArray(mask.astype(np.uint8))
+    image.CopyInformation(grid)
+    moved = sitk.GetArrayFromImage(sitk.Resample(
+        image, target_grid, sitk.Transform(), sitk.sitkNearestNeighbor, 0))
+    target[(moved > 0) & (target == 0)] = value
+
+
+# ---------------------------------------------------------------- outputs ---
+def level_colour(level: str) -> tuple[float, float, float]:
+    import colorsys
+    i = LEVELS.index(level)
+    return colorsys.hsv_to_rgb((i * 0.381966) % 1.0, 0.55, 0.95)
+
+
+def write_qc(ct: sitk.Image, volume: np.ndarray, grid: sitk.Image,
+             levels: list[str], path: Path) -> None:
+    """CT slices with outlines: the quickest way to spot a bad result."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    hu = resample(ct, grid, -1000.0)
+    x = int(np.median(np.nonzero(volume)[2]))
+    y = int(np.median(np.nonzero(volume)[1]))
+    middle = LABEL_ID[levels[len(levels) // 2]]
+    z = int(np.median(np.nonzero(volume == middle)[0]))
+    views = [("Sagittal", hu[:, :, x], volume[:, :, x], "lower", ("A", "P")),
+             ("Coronal", hu[:, y, :], volume[:, y, :], "lower", ("R", "L")),
+             (f"Axial ({levels[len(levels) // 2]})", hu[z], volume[z], "upper", ("R", "L"))]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 6.5), facecolor="white")
+    for ax, (title, image, lab, origin, sides) in zip(axes, views):
+        ax.imshow(image, cmap="gray", vmin=-200, vmax=800, origin=origin)
+        for level in levels:
+            m = lab == LABEL_ID[level]
+            if m.any():
+                ax.contour(m, [0.5], colors=[level_colour(level)], linewidths=1.3)
+        for side, xpos, ha in zip(sides, (0.02, 0.98), ("left", "right")):
+            ax.text(xpos, 0.5, side, transform=ax.transAxes, color="yellow", ha=ha)
+        ax.set_title(title)
+        ax.axis("off")
+    fig.legend(handles=[Line2D([], [], color=level_colour(v), lw=3, label=v) for v in levels],
+               loc="lower center", ncol=min(len(levels), 13), frameon=False)
+    fig.savefig(path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+
+def cut_by_scan_edge(labels: sitk.Image, label: int) -> bool:
+    a = sitk.GetArrayViewFromImage(labels) == label
+    return any(a.take(i, axis).any() for axis in range(3) for i in (0, -1))
+
+
+def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
+          cfg: Settings, fused: bool = False) -> dict:
+    """Turn a CT and a label map into STL files plus the supporting outputs."""
+    present = set(np.unique(sitk.GetArrayViewFromImage(labels)).tolist())
+    found = [v for v in levels if LABEL_ID[v] in present]
+    missing = [v for v in levels if v not in found]
+    if missing:
+        print(f"Not found in this scan: {', '.join(missing)}")
+    if not found:
+        raise UserError("None of the requested levels were found in this scan.")
+
+    ids = [LABEL_ID[v] for v in found]
+    full_grid = make_grid(labels, ids, cfg.voxel, margin=cfg.grow + 5)
+    volume = np.zeros(full_grid.GetSize()[::-1], np.uint8)
+    scene = trimesh.Scene()
+    report: dict = {"settings": vars(cfg), "coordinates": "LPS, mm",
+                    "missing": missing, "vertebrae": {}}
+    done: list[str] = []
+    for level in found:
+        mask, grid = extract_vertebra(ct, labels, LABEL_ID[level], cfg)
+        if mask.sum() * cfg.voxel ** 3 < 500:  # < 0.5 mL: a sliver, not a vertebra
+            print(f"  {level}: only a fragment is visible, skipped")
+            report["missing"].append(level)
+            continue
+        mesh = to_mesh(mask, grid, cfg.smooth)
+        mesh.export(out / f"{level}.stl")
+        paste(volume, full_grid, mask, grid, LABEL_ID[level])
+        cut = cut_by_scan_edge(labels, LABEL_ID[level])
+        report["vertebrae"][level] = {
+            "label": LABEL_ID[level], "volume_ml": round(mesh.volume / 1000, 1),
+            "size_mm_LR_AP_SI": [round(float(v), 1) for v in mesh.extents],
+            "centroid_mm": [round(float(v), 2) for v in mesh.center_mass],
+            "faces": len(mesh.faces), "watertight": bool(mesh.is_watertight),
+            "cut_by_scan_edge": cut}
+        print(f"  {level}: {mesh.volume / 1000:5.1f} mL, "
+              f"{'watertight' if mesh.is_watertight else 'NOT WATERTIGHT, repair in your slicer'}"
+              f"{', INCOMPLETE (cut by the edge of the scan)' if cut else ''}")
+        preview = mesh.copy()
+        preview.visual = trimesh.visual.ColorVisuals(
+            preview, face_colors=[int(c * 255) for c in level_colour(level)] + [255])
+        scene.add_geometry(preview, node_name=level, geom_name=level)
+        done.append(level)
+    if not done:
+        raise UserError("Only fragments of the requested levels are visible.")
+
+    if fused:
+        report["fused_pieces_dropped"] = write_fused(labels, volume, full_grid, out, cfg)
+
+    label_image = sitk.GetImageFromArray(volume)
+    label_image.CopyInformation(full_grid)
+    sitk.WriteImage(label_image, str(out / "labels.nii.gz"), useCompression=True)
+    write_qc(ct, volume, full_grid, done, out / "qc.png")
+    # GLB viewers expect Y up: patient superior (+Z) becomes +Y.
+    scene.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+    scene.export(out / "preview.glb")
+    (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def write_fused(labels: sitk.Image, volume: np.ndarray, grid: sitk.Image,
+                out: Path, cfg: Settings) -> int:
+    """One-piece print: vertebrae joined through the discs. Returns pieces dropped."""
+    bone = volume > 0
+    disc = resample(binary(labels, [DISC_ID]), grid, 0.0) > 0.5
+    # Let discs overlap the endplates by ~1.5 mm, and keep only discs that join two levels.
+    disc = ndi.distance_transform_edt(~disc, sampling=cfg.voxel) <= 1.5 if disc.any() else disc
+    parts, n = ndi.label(disc)
+    keep = [i for i in range(1, n + 1)
+            if len(set(np.unique(volume[parts == i]).tolist()) - {0}) >= 2]
+    solid = ndi.binary_fill_holes(bone | np.isin(parts, keep))
+    pieces = ndi.label(solid)[1]
+    if pieces > 1:
+        print(f"WARNING: fused model is in {pieces} pieces; only the largest was saved.")
+    mesh = to_mesh(largest_component(solid), grid, cfg.smooth)
+    mesh.export(out / "spine_fused.stl")
+    print(f"  fused: {mesh.volume / 1000:.1f} mL, "
+          f"{'watertight' if mesh.is_watertight else 'NOT WATERTIGHT, repair in your slicer'}")
+    return pieces - 1
+
+
+# -------------------------------------------------------------------- CLI ---
+def main(argv: list[str] | None = None) -> int:
+    d = Settings()
+    p = argparse.ArgumentParser(
+        description="Spine CT to 3D-printable vertebrae. Education only, not for clinical use.")
+    p.add_argument("input", type=Path, help="DICOM folder, or .nii.gz / .nrrd file")
+    p.add_argument("-o", "--output", type=Path, help="folder for the results")
+    p.add_argument("--levels", default="L1-L5", help="e.g. L1-L5, T12-S, C1,C2, all")
+    p.add_argument("--fused", action="store_true", help="also save one piece joined by discs")
+    p.add_argument("--fast", action="store_true", help="3 mm AI model: quicker, rougher")
+    p.add_argument("--device", default="gpu", help="gpu (falls back to cpu), cpu or mps")
+    p.add_argument("--series", help="DICOM SeriesInstanceUID to use")
+    p.add_argument("--list-series", action="store_true",
+                   help="print the CT series in a DICOM folder as JSON and stop")
+    p.add_argument("--reuse", action="store_true",
+                   help="reuse the AI result in the output folder (to try other settings)")
+    p.add_argument("--threshold", type=float, default=d.threshold, help="bone HU [%(default)s]")
+    p.add_argument("--grow", type=float, default=d.grow, help="max outward mm [%(default)s]")
+    p.add_argument("--voxel", type=float, default=d.voxel, help="detail in mm [%(default)s]")
+    p.add_argument("--smooth", type=float, default=d.smooth, help="smoothing mm [%(default)s]")
+    p.add_argument("--no-refine", action="store_true", help="use the raw AI mask")
+    a = p.parse_args(argv)
+    if a.output is None and not a.list_series:
+        p.error("the following arguments are required: -o/--output")
+    try:
+        if a.list_series:
+            if not a.input.is_dir():
+                raise UserError(f"Not a folder: {a.input}")
+            print(json.dumps([{k: v for k, v in s.items() if k != "files"}
+                              for s in find_ct_series(a.input)]))
+            return 0
+        if not 0.2 <= a.voxel <= 3:
+            raise UserError("--voxel must be between 0.2 and 3 mm.")
+        if a.grow < 0 or a.smooth < 0:
+            raise UserError("--grow and --smooth cannot be negative.")
+        levels = parse_levels(a.levels)
+        cfg = Settings(threshold=a.threshold, grow=a.grow, voxel=a.voxel,
+                       smooth=a.smooth, refine=not a.no_refine)
+        ct = load_ct(a.input, a.series)
+        a.output.mkdir(parents=True, exist_ok=True)
+        saved = a.output / "ai_labels.nii.gz"
+        if a.reuse:
+            if not saved.exists():
+                raise UserError(f"--reuse needs {saved}; run once without it first.")
+            labels = sitk.ReadImage(str(saved))
+            same = (labels.GetSize() == ct.GetSize()
+                    and np.allclose(labels.GetOrigin(), ct.GetOrigin(), atol=1e-2)
+                    and np.allclose(labels.GetSpacing(), ct.GetSpacing(), atol=1e-3))
+            if not same:
+                raise UserError("The saved AI result belongs to a different scan.")
+            if a.fused and not (sitk.GetArrayViewFromImage(labels) == DISC_ID).any():
+                raise UserError("The saved AI result has no discs; run --fused without --reuse.")
+        else:
+            print("Labelling vertebrae (the first run downloads the AI model)...")
+            labels = segment(ct, levels, a.output, fast=a.fast, device=a.device, discs=a.fused)
+            sitk.WriteImage(labels, str(saved), useCompression=True)
+        print("Building models...")
+        build(ct, labels, levels, a.output, cfg, fused=a.fused)
+    except UserError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print(f"Done. Check {a.output / 'qc.png'} before you print.")
+    return 0
+
+
+if __name__ == "__main__":  # required on Windows, where workers re-import this file
+    sys.exit(main())

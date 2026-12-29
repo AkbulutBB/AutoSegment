@@ -10,7 +10,7 @@ Turns a spine CT into separate, watertight, 3D-printable vertebrae.
 
 ## Install
 
-Python 3.10 or newer. For an NVIDIA GPU on Windows, install PyTorch with CUDA from pytorch.org first.
+Python 3.11 to 3.13 (PyTorch no longer supports 3.10). For an NVIDIA GPU on Windows, install PyTorch with CUDA from pytorch.org first.
 
 ```
 python -m venv venv
@@ -51,6 +51,9 @@ The first run downloads the AI model. `--reuse` skips the AI step, so trying oth
 |---|---|
 | Holes or missing thin bone (osteoporosis) | `--threshold 100` |
 | Surface too fat, or facets merging in `--fused` | `--threshold 200` or `--grow 0.8` |
+| Ragged endplates | `--grow 0.8` |
+| Neighbours fuse on the print bed | Facets touch when the STLs are loaded together: move them apart, or print each level alone |
+| Tip of a facet has the neighbour's colour | An AI labelling error; no setting fixes it, so correct it in 3D Slicer |
 | Stepped surface | A thinner-slice reconstruction (1 mm or less); `--smooth 0.8` hides some of it |
 | Wrong series picked | `--series` with an ID from the printed list |
 | Slow without a GPU | `--fast` (rougher) |

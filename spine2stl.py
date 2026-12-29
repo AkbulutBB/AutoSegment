@@ -3,6 +3,7 @@
 
     python spine2stl.py my_dicom_folder -o out --levels L1-L5
     python spine2stl.py scan.nii.gz     -o out --levels T12-S --fused
+    python spine2stl.py scan.nii.gz     -o out --levels L1-S  --base slide
 
 Steps
   1. Load a DICOM folder or a NIfTI/NRRD file.
@@ -16,6 +17,7 @@ surgical planning or intraoperative use.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import locale
 import os
@@ -52,6 +54,42 @@ class Settings:
     voxel: float = 0.6         # mm, isotropic working resolution
     smooth: float = 1.0        # mm, Gaussian sigma applied before meshing
     refine: bool = True
+
+
+@dataclass
+class Base:
+    """Support under the vertebral bodies; the spine lies on its front. Sizes in mm.
+
+    slide: a straight T-shaped rail that slides into the slot of a training platform.
+    board: a plate with four screw holes, for a wooden board. Its neck follows a sideways curve.
+    """
+    kind: str = "slide"
+    slot_width: float = 76.0   # slide: inside the platform, left to right
+    slot_height: float = 12.0  # slide
+    clearance: float = 0.5     # slide: total play; the plate is this much smaller than the slot
+    board_width: float = 74.0  # board: at least this wide
+    board_thickness: float = 5.0
+    hole: float = 4.5          # board: countersunk, for 4 mm screws
+    neck: float = 45.0         # width of the part that rises to the spine
+    gap: float = 2.0           # from the plate to the lowest bone; keeps the neck low
+    overlap: float = 3.0       # how deep the neck reaches into the bone, to hold it
+
+    @property
+    def width(self) -> float:
+        return self.slot_width - self.clearance if self.kind == "slide" else self.board_width
+
+    @property
+    def thickness(self) -> float:
+        return self.slot_height - self.clearance if self.kind == "slide" else self.board_thickness
+
+    def check(self) -> None:
+        if min(self.width, self.thickness, self.neck, self.hole) <= 0 or min(
+                self.clearance, self.gap) < 0:
+            raise UserError("The base sizes must be above zero.")
+        if self.neck > self.width:
+            raise UserError("The neck of the base cannot be wider than its plate.")
+        if self.kind == "board" and self.thickness < self.hole:
+            raise UserError("The plate is too thin for countersunk screw holes of this size.")
 
 
 def allow_any_path() -> None:
@@ -524,7 +562,7 @@ def cut_by_scan_edge(labels: sitk.Image, label: int) -> bool:
 
 
 def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
-          cfg: Settings, fused: bool = False) -> dict:
+          cfg: Settings, fused: bool = False, base: Base | None = None) -> dict:
     """Turn a CT and a label map into STL files plus the supporting outputs."""
     present = set(np.unique(sitk.GetArrayViewFromImage(labels)).tolist())
     found = [v for v in levels if LABEL_ID[v] in present]
@@ -576,8 +614,13 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
     if not done:
         raise UserError("Only fragments of the requested levels are visible.")
 
-    if fused:
-        report["fused_pieces_dropped"] = write_fused(labels, volume, full_grid, out, cfg)
+    if fused or base:
+        solid = fuse(labels, volume, full_grid, cfg)
+        report["fused_pieces_dropped"] = write_fused(solid, full_grid, out, cfg)
+        if base:
+            rail, report["base"] = write_base(solid, volume, full_grid, out, cfg, base)
+            rail.visual = trimesh.visual.ColorVisuals(rail, face_colors=[170, 170, 170, 255])
+            scene.add_geometry(rail, node_name="base", geom_name="base")
 
     label_image = sitk.GetImageFromArray(volume)
     label_image.CopyInformation(full_grid)
@@ -590,9 +633,8 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
     return report
 
 
-def write_fused(labels: sitk.Image, volume: np.ndarray, grid: sitk.Image,
-                out: Path, cfg: Settings) -> int:
-    """One-piece print: vertebrae joined through the discs. Returns pieces dropped."""
+def fuse(labels: sitk.Image, volume: np.ndarray, grid: sitk.Image, cfg: Settings) -> np.ndarray:
+    """The vertebrae joined through the discs, as one mask."""
     bone = volume > 0
     disc = resample(binary(labels, [DISC_ID]), grid, 0.0) > 0.5
     # Let discs overlap the endplates by ~1.5 mm, and keep only discs that join two levels.
@@ -600,7 +642,11 @@ def write_fused(labels: sitk.Image, volume: np.ndarray, grid: sitk.Image,
     parts, n = ndi.label(disc)
     keep = [i for i in range(1, n + 1)
             if len(set(np.unique(volume[parts == i]).tolist()) - {0}) >= 2]
-    solid = ndi.binary_fill_holes(bone | np.isin(parts, keep))
+    return ndi.binary_fill_holes(bone | np.isin(parts, keep))
+
+
+def write_fused(solid: np.ndarray, grid: sitk.Image, out: Path, cfg: Settings) -> int:
+    """One-piece print. Returns the number of pieces dropped."""
     pieces = ndi.label(solid)[1]
     if pieces > 1:
         print(f"WARNING: fused model is in {pieces} pieces; only the largest was saved.")
@@ -611,15 +657,265 @@ def write_fused(labels: sitk.Image, volume: np.ndarray, grid: sitk.Image,
     return pieces - 1
 
 
+# ------------------------------------------------------------------- base ---
+def body_centres(levels: dict[int, np.ndarray]) -> np.ndarray:
+    """Points in the midline, sorted along the spine: one per vertebral body, three in the sacrum.
+
+    Of a vertebra only the front 15 mm counts, because the spinous process swings away from the
+    body in scoliosis. The sacrum counts whole: it is symmetric, but its front is not flat.
+    """
+    centres = []
+    for label, points in levels.items():
+        if label == LABEL_ID["S"]:
+            edges = np.linspace(points[:, 0].min(), points[:, 0].max(), 4)[1:-1]
+            zone = np.digitize(points[:, 0], edges)
+            centres += [points[zone == i].mean(axis=0) for i in range(3) if (zone == i).any()]
+        else:
+            centres.append(points[points[:, 2] <= points[:, 2].min() + 15].mean(axis=0))
+    return np.array(sorted(centres, key=lambda c: c[0]))
+
+
+def front_profile(levels: dict[int, np.ndarray], midline: np.ndarray,
+                  half: float) -> tuple[np.ndarray, np.ndarray]:
+    """Height of the front of the vertebral bodies in 1 mm steps along the base.
+
+    Points are (along, across, up), and midline holds such points on the middle of the neck.
+    Within a level the front is followed from its lowest point until it rises steeply, which is
+    where the body ends and the pedicles, facets or a loose arch begin. The base must never
+    reach those.
+    """
+    start = min(p[:, 0].min() for p in levels.values())
+    count = int(max(p[:, 0].max() for p in levels.values()) - start) + 1
+    front = np.full(count, np.inf)
+    for points in levels.values():
+        middle = np.interp(points[:, 0], midline[:, 0], midline[:, 1])
+        points = points[np.abs(points[:, 1] - middle) <= half]
+        low = np.full(count, np.inf)
+        np.minimum.at(low, (points[:, 0] - start).astype(int), points[:, 2])
+        if not np.isfinite(low).any():
+            continue
+        lowest = int(low.argmin())
+        for step in (1, -1):
+            i = lowest
+            while 0 <= i < count and np.isfinite(low[i]):
+                if (i - lowest) * step >= 2 and abs(low[i] - low[i - 2 * step]) > 4:  # over 2:1
+                    break
+                front[i] = min(front[i], low[i])
+                i += step
+    known = np.flatnonzero(np.isfinite(front))
+    if not len(known):
+        raise UserError("The base cannot reach the vertebral bodies. Try a wider neck.")
+    columns = np.arange(known[0], known[-1] + 1)
+    return start + columns + 0.5, np.interp(columns, known, front[known])
+
+
+def base_frame(levels: dict[int, np.ndarray], half: float) -> np.ndarray:
+    """Rotation from LPS to the base. Rows: along (cranial), across (left), up (posterior).
+
+    Seen from the side, the base takes the tilt that leaves the least space under the spine,
+    so the neck is as low as possible.
+    """
+    along = np.array([0.0, 0.0, 1.0])
+    slopes = np.tan(np.radians(np.arange(-45, 45.1, 0.25)))
+    for _ in range(3):  # each round starts from the frame that the last one improved
+        for sideways in (True, False):
+            along /= np.linalg.norm(along)
+            up = np.array([0.0, 1.0, 0.0]) - along[1] * along
+            up /= np.linalg.norm(up)
+            turn = np.array([along, np.cross(up, along), up])  # right-handed: never a mirror
+            turned = {i: p @ turn.T for i, p in levels.items()}
+            centres = body_centres(turned)
+            if sideways:
+                if len(centres) > 1:
+                    along = along + np.polyfit(centres[:, 0], centres[:, 1], 1)[0] * turn[1]
+                continue
+            x, front = front_profile(turned, centres, half)
+            x = x - x.mean()
+            along = along + slopes[np.argmax([(front - s * x).min() for s in slopes])] * up
+    return turn
+
+
+def screw_positions(bone: np.ndarray, length: float, inner: tuple[float, float],
+                    base: Base) -> tuple[tuple[float, float], list[tuple[float, float]]]:
+    """Sides of the plate and the four hole centres (along, across), clear of bone from above.
+
+    Each side of the plate moves out from its inner limit, and its two holes move in from the
+    corners, until a screwdriver can reach them. A narrow plate and holes near the corners are
+    both preferred.
+    """
+    edge = base.hole + 4  # leaves 4 mm of plate around the countersink
+    if length < 4 * edge:
+        raise UserError("This piece is too short for four screw holes. Choose more vertebrae.")
+    inwards = np.arange(0, min(30, length / 5) + 1, 1.0)
+    sides, holes = [], []
+    for limit, direction in zip(inner, (-1, 1)):
+        best = None
+        for wider in np.arange(0, 150, 2.0):
+            if best and wider >= best[0]:
+                break
+            y = limit + direction * (wider - edge)
+            near = bone[np.abs(bone[:, 1] - y) <= 5]  # 10 mm wide space for the driver
+            pair = []
+            for corner, step in ((edge, 1), (length - edge, -1)):
+                clear = [v for v in inwards if not (
+                    np.hypot(near[:, 0] - corner - step * v, near[:, 1] - y) <= 5).any()]
+                if clear:
+                    pair.append((float(corner + step * clear[0]), float(y), clear[0]))
+            if len(pair) == 2:
+                cost = wider + max(p[2] for p in pair) / 2
+                if best is None or cost < best[0]:
+                    best = (cost, limit + direction * wider, pair)
+        if best is None:
+            raise UserError("No place was found for the screw holes.")
+        sides.append(float(best[1]))
+        holes += [p[:2] for p in best[2]]
+    return (sides[0], sides[1]), holes
+
+
+def write_base(solid: np.ndarray, volume: np.ndarray, grid: sitk.Image, out: Path,
+               cfg: Settings, base: Base) -> tuple[trimesh.Trimesh, dict]:
+    """Fused spine on a base, lying flat on z = 0. Returns the base alone in LPS, and a report."""
+    import manifold3d as m3
+
+    def to_manifold(mesh: trimesh.Trimesh) -> m3.Manifold:
+        body = m3.Manifold(m3.Mesh(np.asarray(mesh.vertices, np.float32),
+                                   np.asarray(mesh.faces, np.uint32)))
+        if body.status() != m3.Error.NoError:
+            raise UserError("The fused spine has surface errors, so the base cannot be joined. "
+                            "Try a slightly different Smoothing or Detail.")
+        return body
+
+    def to_trimesh(body: m3.Manifold) -> trimesh.Trimesh:
+        mesh = body.to_mesh()
+        return trimesh.Trimesh(mesh.vert_properties[:, :3], mesh.tri_verts, process=True)
+
+    def prism(outline: list, depth: float) -> m3.Manifold:  # outline runs counterclockwise
+        return m3.CrossSection([np.array(outline)]).extrude(depth)
+
+    origin = np.asarray(grid.GetOrigin())
+    levels = {int(i): np.argwhere(volume == i)[:, ::-1] * cfg.voxel + origin
+              for i in np.unique(volume[volume > 0])}
+    turn = base_frame(levels, base.neck / 2)
+
+    # Every sizeable piece takes part: the base also holds vertebrae that no disc joins.
+    spine = to_mesh(np.logical_or.reduce(sizeable_pieces(solid, cfg.voxel)), grid, cfg.smooth)
+    turned = spine.vertices @ turn.T
+    centres = body_centres({i: p @ turn.T for i, p in levels.items()})
+    middle = (centres[:, 1].min() + centres[:, 1].max()) / 2
+    shift = np.array([-turned[:, 0].min(), -middle,
+                      base.thickness + base.gap - turned[:, 2].min()])
+    move = np.eye(4)
+    move[:3, :3], move[:3, 3] = turn, shift
+    spine.apply_transform(move)
+    levels = {i: p @ turn.T + shift for i, p in levels.items()}
+    length = float(spine.vertices[:, 0].max())
+    centres += shift
+
+    along = np.arange(0.0, length + 1)
+    across = np.zeros_like(along)
+    sway = float(np.abs(centres[:, 1]).max())
+    if base.kind == "board":
+        across = ndi.gaussian_filter1d(
+            np.interp(along, centres[:, 0], centres[:, 1]), 8, mode="nearest")
+    elif sway > base.neck / 4:
+        print(f"NOTE: the spine curves up to {sway:.0f} mm to the side of this straight rail. "
+              "Check that it is held well, or use the screw-on base, which follows the curve.")
+    x, front = front_profile(levels, np.column_stack([along, across]), base.neck / 2)
+    top = ndi.gaussian_filter1d(front, 1.5, mode="nearest") + base.overlap
+
+    # Neck: its outline from the side, cut to its outline from above.
+    low = base.thickness / 2
+    reach = 2 * (sway + base.neck)
+    side = prism([(x[0], low), (x[-1], low), *zip(x[::-1], top[::-1])], reach)
+    side = side.rotate([90, 0, 0]).translate([0, reach / 2, 0])
+    above = prism([*zip(along, across - base.neck / 2),
+                   *zip(along[::-1], across[::-1] + base.neck / 2)], float(top.max()) + 1)
+    sides, holes = (-base.width / 2, base.width / 2), []
+    if base.kind == "board":
+        sides = (min(sides[0], float(across.min()) - base.neck / 2),
+                 max(sides[1], float(across.max()) + base.neck / 2))
+        sides, holes = screw_positions(spine.vertices, length, sides, base)
+    width = sides[1] - sides[0]
+    support = (side ^ above) + m3.Manifold.cube([length, width, base.thickness]).translate(
+        [0, sides[0], 0])
+    radius = base.hole / 2
+    for at in holes:  # 90 degree countersink, so the heads end up level with the plate
+        support -= m3.Manifold.cylinder(base.thickness + 2, radius, radius, 64).translate(
+            [*at, -1])
+        support -= m3.Manifold.cylinder(radius + 0.2, radius, 2 * radius + 0.2, 64).translate(
+            [*at, base.thickness - radius])
+
+    parts = (to_manifold(spine) + support).decompose()
+    joined = next(b for b in parts if b.bounding_box()[2] < low)  # the part with the plate
+    model = to_trimesh(joined)
+    file = out / f"spine_{base.kind}_base.stl"
+    model.export(file)
+
+    # Anything that touches neither the base nor its neighbours, such as a loose arch.
+    loose = [to_trimesh(b) for b in parts
+             if b is not joined and b.volume() >= MIN_PIECE_ML * 1000]
+    back = np.linalg.inv(move)
+    names = {v: k for k, v in LABEL_ID.items()}
+    owners = []
+    for part in loose:
+        at = trimesh.transform_points(part.vertices, back)
+        index = np.rint((at - origin) / cfg.voxel).astype(int)[:, ::-1]
+        found = volume[tuple(np.clip(index, 0, np.array(volume.shape) - 1).T)]
+        owners.append(names.get(int(np.bincount(found[found > 0], minlength=1).argmax()), "?"))
+    loose_file = out / f"spine_{base.kind}_base_loose_parts.stl"
+    loose_file.unlink(missing_ok=True)  # may be left from an earlier run
+    if loose:
+        trimesh.util.concatenate(loose).export(loose_file)
+        print(f"NOTE: {', '.join(dict.fromkeys(owners))}: a part touches neither the base nor "
+              f"its neighbours, for example a loose arch. It is saved in {loose_file.name}.")
+
+    alone = to_trimesh(support)
+    alone.apply_transform(back)
+    alone.export(out / "base.stl")
+    plate = [round(length, 1), round(width, 1), base.thickness]
+    print(f"  {file.name}: plate {plate[0]:.0f} x {plate[1]:g} x {plate[2]:g} mm, neck "
+          f"{base.neck:g} mm wide and up to {top.max() - base.thickness:.0f} mm high, "
+          f"{'watertight' if model.is_watertight else 'NOT WATERTIGHT, repair in your slicer'}")
+    print(f"  It is {' x '.join(f'{v:.0f}' for v in model.extents)} mm in all. "
+          "Check that this fits your printer.")
+    return alone, {
+        **vars(base), "file": file.name, "plate_mm": plate,
+        "screw_holes_mm": [[round(v, 1) for v in at] for at in holes],
+        "neck_height_max": round(float(top.max() - base.thickness), 1),
+        "sideways_curve_mm": round(sway, 1),
+        "model_size_mm": [round(float(v), 1) for v in model.extents],
+        "watertight": bool(model.is_watertight), "loose_parts": owners,
+        "lps_to_model": move.round(6).tolist()}
+
+
 # -------------------------------------------------------------------- CLI ---
 def main(argv: list[str] | None = None) -> int:
-    d = Settings()
+    d, b = Settings(), Base()
     p = argparse.ArgumentParser(
         description="Spine CT to 3D-printable vertebrae. Education only, not for clinical use.")
     p.add_argument("input", type=Path, help="DICOM folder, or .nii.gz / .nrrd file")
     p.add_argument("-o", "--output", type=Path, help="folder for the results")
     p.add_argument("--levels", default="L1-L5", help="e.g. L1-L5, T12-S, C1,C2, all")
     p.add_argument("--fused", action="store_true", help="also save one piece joined by discs")
+    p.add_argument("--base", choices=("slide", "board"),
+                   help="also save the fused piece on a base: 'slide' fits the slot of a training "
+                        "platform, 'board' has four screw holes")
+    p.add_argument("--slot-width", type=float, default=b.slot_width,
+                   help="slide: slot of the platform, mm [%(default)s]")
+    p.add_argument("--slot-height", type=float, default=b.slot_height,
+                   help="slide: slot of the platform, mm [%(default)s]")
+    p.add_argument("--slot-clearance", type=float, default=b.clearance,
+                   help="slide: how much smaller the plate is than the slot, mm [%(default)s]")
+    p.add_argument("--board-width", type=float, default=b.board_width,
+                   help="board: smallest plate width, mm [%(default)s]")
+    p.add_argument("--board-thickness", type=float, default=b.board_thickness,
+                   help="board: plate, mm [%(default)s]")
+    p.add_argument("--board-hole", type=float, default=b.hole,
+                   help="board: diameter of the screw holes, mm [%(default)s]")
+    p.add_argument("--base-neck", type=float, default=b.neck,
+                   help="width of the part that meets the spine, mm [%(default)s]")
+    p.add_argument("--base-gap", type=float, default=b.gap,
+                   help="plate to lowest bone, mm [%(default)s]")
     p.add_argument("--fast", action="store_true", help="3 mm AI model: quicker, rougher")
     p.add_argument("--device", default="gpu", help="gpu (falls back to cpu), cpu or mps")
     p.add_argument("--series", help="DICOM SeriesInstanceUID to use")
@@ -647,6 +943,14 @@ def main(argv: list[str] | None = None) -> int:
             raise UserError("--voxel must be between 0.2 and 3 mm.")
         if a.grow < 0 or a.smooth < 0:
             raise UserError("--grow and --smooth cannot be negative.")
+        base = None
+        if a.base:
+            if importlib.util.find_spec("manifold3d") is None:  # say so before the slow AI step
+                raise UserError("The base needs one more package. Run: pip install manifold3d")
+            base = Base(a.base, a.slot_width, a.slot_height, a.slot_clearance, a.board_width,
+                        a.board_thickness, a.board_hole, a.base_neck, a.base_gap)
+            base.check()
+        fused = a.fused or base is not None  # the base carries the fused spine
         levels = parse_levels(a.levels)
         cfg = Settings(threshold=a.threshold, grow=a.grow, voxel=a.voxel,
                        smooth=a.smooth, refine=not a.no_refine)
@@ -662,15 +966,16 @@ def main(argv: list[str] | None = None) -> int:
                     and np.allclose(labels.GetSpacing(), ct.GetSpacing(), atol=1e-3))
             if not same:
                 raise UserError("The saved AI result belongs to a different scan.")
-            if a.fused and not (sitk.GetArrayViewFromImage(labels) == DISC_ID).any():
-                raise UserError("The saved AI result has no discs; run --fused without --reuse.")
+            if fused and not (sitk.GetArrayViewFromImage(labels) == DISC_ID).any():
+                raise UserError("The saved AI result has no discs, which the fused piece "
+                                "and the base need. Run once without reusing it.")
         else:
             print(describe_device(a.device))
             print("Labelling vertebrae (the first run downloads the AI model)...")
-            labels = segment(ct, levels, a.output, fast=a.fast, device=a.device, discs=a.fused)
+            labels = segment(ct, levels, a.output, fast=a.fast, device=a.device, discs=fused)
             sitk.WriteImage(labels, str(saved), useCompression=True)
         print("Building models...")
-        build(ct, labels, levels, a.output, cfg, fused=a.fused)
+        build(ct, labels, levels, a.output, cfg, fused=fused, base=base)
     except UserError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

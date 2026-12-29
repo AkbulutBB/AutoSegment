@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -59,6 +60,18 @@ def stop(process: subprocess.Popen) -> None:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def remove_scan_copies(folder: Path) -> Path | None:
+    """A stopped run cannot tidy up, so delete its copy of the scan. Returns any that stays."""
+    for _ in range(10):  # Windows can hold a file for a moment after its process ends
+        left = list(folder.glob(f"{TEMP_PREFIX}*"))
+        if not left:
+            return None
+        for copy in left:
+            shutil.rmtree(copy, ignore_errors=True)
+        time.sleep(0.1)
+    return next(folder.glob(f"{TEMP_PREFIX}*"), None)
 
 
 def read_lines(process: subprocess.Popen, emit) -> None:
@@ -338,9 +351,8 @@ class App(ttk.Frame):
     def _finished(self, code: int) -> None:
         self.process = None
         self._set_running(False)
-        # A stopped process cannot tidy up, so remove its private copy of the scan here.
-        for leftover in self.result.glob(f"{TEMP_PREFIX}*"):
-            shutil.rmtree(leftover, ignore_errors=True)
+        if kept := remove_scan_copies(self.result):
+            self._write(f"WARNING: a temporary copy of the scan is still in {kept}. Delete it.")
         self._update_reuse()
         if self.cancelled:
             self.status.set("Cancelled.")
@@ -453,8 +465,9 @@ class App(ttk.Frame):
                 return
             stop(self.process)
             self.process.wait()
-            for leftover in self.result.glob(f"{TEMP_PREFIX}*"):
-                shutil.rmtree(leftover, ignore_errors=True)
+            if kept := remove_scan_copies(self.result):
+                messagebox.showwarning("spine2stl", "A temporary copy of the scan is still in "
+                                       f"{kept}. Please delete it.")
         self.root.destroy()
 
 

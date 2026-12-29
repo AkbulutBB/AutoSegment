@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import locale
+import os
 import re
 import sys
 import tempfile
@@ -49,6 +51,15 @@ class Settings:
     voxel: float = 0.6         # mm, isotropic working resolution
     smooth: float = 0.5        # mm, Gaussian sigma applied before meshing
     refine: bool = True
+
+
+def allow_any_path() -> None:
+    """Let SimpleITK open Windows folders whose names have letters such as ğ, ş or ı."""
+    if os.name == "nt":
+        try:  # LC_CTYPE only: a full locale change could switch to decimal commas
+            locale.setlocale(locale.LC_CTYPE, "en_US.UTF-8")
+        except locale.Error:
+            pass
 
 
 # ------------------------------------------------------------------ input ---
@@ -181,6 +192,8 @@ def segment(ct: sitk.Image, levels: list[str], out: Path, *, fast: bool,
                 raise RuntimeError("TotalSegmentator returned a different image grid.")
             return sitk.GetArrayFromImage(image)
 
+        print("The AI is running. Without a GPU this can take 10 minutes or more, "
+              "with no further messages until it ends.")
         raw = run("total", roi_subset=list(names), fast=fast)
         for index, name in class_map["total"].items():
             if name in names:
@@ -444,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--smooth", type=float, default=d.smooth, help="smoothing mm [%(default)s]")
     p.add_argument("--no-refine", action="store_true", help="use the raw AI mask")
     a = p.parse_args(argv)
+    allow_any_path()
     if a.output is None and not a.list_series:
         p.error("the following arguments are required: -o/--output")
     try:

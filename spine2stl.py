@@ -46,10 +46,10 @@ class UserError(Exception):
 @dataclass
 class Settings:
     threshold: float = 150.0   # HU above which a voxel counts as bone
-    grow: float = 1.5          # mm the surface may move outwards from the AI mask
+    grow: float = 0.8          # mm the surface may move outwards from the AI mask
     core: float = 1.0          # mm the surface may move inwards from the AI mask
     voxel: float = 0.6         # mm, isotropic working resolution
-    smooth: float = 0.5        # mm, Gaussian sigma applied before meshing
+    smooth: float = 1.0        # mm, Gaussian sigma applied before meshing
     refine: bool = True
 
 
@@ -150,6 +150,30 @@ def _load_dicom(folder: Path, series_id: str | None) -> sitk.Image:
 
 
 # ----------------------------------------------------------- segmentation ---
+def describe_device(device: str) -> str:
+    """Say in plain words where the AI will run and, without a GPU, why."""
+    import torch
+
+    if device == "cpu":
+        return "The AI runs on the CPU, as chosen."
+    if device == "mps":
+        if torch.backends.mps.is_available():
+            return "The AI runs on the Apple GPU."
+        raise UserError("The Apple GPU option works only on a Mac with Apple silicon.")
+    if torch.cuda.is_available():
+        return f"The AI runs on the GPU: {torch.cuda.get_device_name(0)}."
+    if sys.platform == "darwin":
+        why = "To use the GPU of an Apple silicon Mac, choose the Apple GPU (--device mps)."
+    elif torch.version.cuda is None:
+        why = ("The installed PyTorch has no support for NVIDIA GPUs (CPU-only build). If this "
+               "computer has an NVIDIA GPU, run 'pip uninstall torch torchvision', then install "
+               "the CUDA build from https://pytorch.org/get-started/locally/")
+    else:
+        why = ("PyTorch supports NVIDIA GPUs but cannot reach one. Update the NVIDIA driver and "
+               "restart. AMD and Intel GPUs cannot be used.")
+    return f"No usable GPU, so the AI runs on the CPU, which is slower. {why}"
+
+
 def segment(ct: sitk.Image, levels: list[str], out: Path, *, fast: bool,
             device: str, discs: bool) -> sitk.Image:
     """Run TotalSegmentator and return a label map that uses LABEL_ID."""
@@ -193,7 +217,7 @@ def segment(ct: sitk.Image, levels: list[str], out: Path, *, fast: bool,
             return sitk.GetArrayFromImage(image)
 
         print("The AI is running. Without a GPU this can take 10 minutes or more, "
-              "with no further messages until it ends.")
+              "with few messages until it ends.")
         raw = run("total", roi_subset=list(names), fast=fast)
         for index, name in class_map["total"].items():
             if name in names:
@@ -301,6 +325,11 @@ def to_mesh(mask: np.ndarray, grid: sitk.Image, smooth: float) -> trimesh.Trimes
     return mesh
 
 
+def smoothed(mask: np.ndarray, sigma: float) -> np.ndarray:
+    """The mask as it will be printed: to_mesh() draws its surface around the same field."""
+    return ndi.gaussian_filter(mask.astype(np.float32), sigma) > 0.5
+
+
 def paste(target: np.ndarray, target_grid: sitk.Image, mask: np.ndarray,
           grid: sitk.Image, value: int) -> None:
     image = sitk.GetImageFromArray(mask.astype(np.uint8))
@@ -369,6 +398,7 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
     ids = [LABEL_ID[v] for v in found]
     full_grid = make_grid(labels, ids, cfg.voxel, margin=cfg.grow + 5)
     volume = np.zeros(full_grid.GetSize()[::-1], np.uint8)
+    printed = np.zeros_like(volume)  # smoothed like the STLs, so the QC shows the real surface
     scene = trimesh.Scene()
     report: dict = {"settings": vars(cfg), "coordinates": "LPS, mm",
                     "missing": missing, "vertebrae": {}}
@@ -382,6 +412,7 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
         mesh = to_mesh(mask, grid, cfg.smooth)
         mesh.export(out / f"{level}.stl")
         paste(volume, full_grid, mask, grid, LABEL_ID[level])
+        paste(printed, full_grid, smoothed(mask, cfg.smooth / cfg.voxel), grid, LABEL_ID[level])
         cut = cut_by_scan_edge(labels, LABEL_ID[level])
         report["vertebrae"][level] = {
             "label": LABEL_ID[level], "volume_ml": round(mesh.volume / 1000, 1),
@@ -406,7 +437,7 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
     label_image = sitk.GetImageFromArray(volume)
     label_image.CopyInformation(full_grid)
     sitk.WriteImage(label_image, str(out / "labels.nii.gz"), useCompression=True)
-    write_qc(ct, volume, full_grid, done, out / "qc.png")
+    write_qc(ct, printed, full_grid, done, out / "qc.png")
     # GLB viewers expect Y up: patient superior (+Z) becomes +Y.
     scene.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
     scene.export(out / "preview.glb")
@@ -489,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.fused and not (sitk.GetArrayViewFromImage(labels) == DISC_ID).any():
                 raise UserError("The saved AI result has no discs; run --fused without --reuse.")
         else:
+            print(describe_device(a.device))
             print("Labelling vertebrae (the first run downloads the AI model)...")
             labels = segment(ct, levels, a.output, fast=a.fast, device=a.device, discs=a.fused)
             sitk.WriteImage(labels, str(saved), useCompression=True)

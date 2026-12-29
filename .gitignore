@@ -1,0 +1,40 @@
+# Patient data and results must never be committed.
+# DICOM files often have no extension, so keep scans outside this folder,
+# or in data/ or scans/, which are ignored whole.
+/data/
+/scans/
+/out/
+*_spine/
+_tmp_spine2stl_*/
+DICOMDIR
+*.[dD][cC][mM]
+*.[dD][iI][cC][oO][mM]
+*.[iI][mM][aA]
+*.nii
+*.nii.gz
+*.nrrd
+*.nhdr
+*.mha
+*.mhd
+*.raw
+*.zip
+*.7z
+
+# Models and reports made by spine2stl
+*.stl
+*.glb
+*.3mf
+qc.png
+report.json
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

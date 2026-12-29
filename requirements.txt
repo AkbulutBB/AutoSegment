@@ -1,0 +1,9 @@
+TotalSegmentator>=2.18,<3
+SimpleITK>=2.4
+trimesh>=4.0
+scikit-image>=0.22
+scipy>=1.11
+matplotlib>=3.8
+numpy
+vtk>=9.3
+Pillow>=10

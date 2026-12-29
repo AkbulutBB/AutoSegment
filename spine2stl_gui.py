@@ -360,7 +360,10 @@ class App(ttk.Frame):
             self.status.set("Cancelled.")
             self.qc.configure(text="Cancelled.")
         elif code == 0:
-            self.status.set("Done. Check the outlines before you print.")
+            log = self.log.get("1.0", "end")
+            self.status.set("Done. Read the notes in the Progress tab, then check the outlines."
+                            if "NOTE:" in log or "SEPARATE PIECES" in log
+                            else "Done. Check the outlines before you print.")
             self.view_button.configure(state="normal")
             self.open_button.configure(state="normal")
             self._load_qc(self.result / "qc.png")

@@ -51,6 +51,8 @@ The first run downloads the AI model. `--reuse` skips the AI step, so trying oth
 |---|---|
 | Holes or missing thin bone (osteoporosis) | `--threshold 100`, then `--grow 1.5` |
 | Surface too fat, or facets merging in `--fused` | `--threshold 200` or `--grow 0.5` |
+| Level "in 2 separate pieces" | A loose posterior arch (pars defect) is kept in the same STL, in its true position. It has no bridge to the body, so print it as its own part or add a support |
+| Loose arch still missing | The log says so. Label it in 3D Slicer if the AI joined it to a neighbour |
 | Bumpy surface | `--smooth 1.5` |
 | Fine detail or thin bone lost | `--smooth 0.5` |
 | Neighbours fuse on the print bed | Facets touch when the STLs are loaded together: move them apart, or print each level alone |

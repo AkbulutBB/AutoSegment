@@ -32,6 +32,8 @@ Choose the scan, the series and the vertebrae, then press **Create models**. Whe
 python spine2stl.py my_dicom_folder -o out --levels L1-L5
 python spine2stl.py my_dicom_folder -o out --levels L3-S --fused
 python spine2stl.py my_dicom_folder -o out --levels L1-L5 --reuse --threshold 120
+python spine2stl.py my_dicom_folder -o out --levels L1-S --base slide
+python spine2stl.py my_dicom_folder -o out --levels T1-S --base board
 ```
 
 The first run downloads the AI model. `--reuse` skips the AI step, so trying other settings is quick.
@@ -40,10 +42,26 @@ The first run downloads the AI model. `--reuse` skips the AI step, so trying oth
 |---|---|
 | `L1.stl`, `L2.stl`, ... | One vertebra each, in mm, sharing one coordinate system |
 | `spine_fused.stl` | One piece joined through the discs (`--fused`) |
+| `spine_slide_base.stl`, `spine_board_base.stl` | The fused piece on a base (`--base`), lying flat. `base.stl` is the last base alone, in the coordinates of the vertebrae |
 | `qc.png` | CT with outlines. **Check this before printing.** |
 | `preview.glb` | Coloured 3D view |
 | `labels.nii.gz`, `report.json` | Label map, centroids and sizes, for other software. C1=1 ... C7=7, T1=8 ... T12=19, L1=20 ... L5=24, S=25 |
 | `ai_labels.nii.gz` | Unrefined AI result, used by `--reuse` |
+
+## Put the spine on a base
+
+Both bases run along the whole length of the fused spine, which lies on its front with the posterior elements up. A neck follows the front of the vertebral bodies, and the tool chooses the tilt that keeps it lowest.
+
+| Base | Made for | Default sizes (mm) |
+|---|---|---|
+| `--base slide` | Sliding into the slot of a training platform. Straight, without holes | Slot 76 x 12 with 0.5 clearance in total, so the plate is 75.5 x 11.5. Neck 45 wide |
+| `--base board` | Screwing to a wooden board, for example a large scoliosis model. The neck follows the sideways curve | Plate 74 x 5, wider if needed. Four 4.5 countersunk holes for 4 mm screws, placed where a screwdriver can reach them from above |
+
+Change the sizes in the window, or with `--slot-width`, `--slot-height`, `--slot-clearance`, `--board-width`, `--board-thickness`, `--board-hole`, `--base-neck` and `--base-gap`.
+
+- The clearance depends on your printer. Print a short piece of the plate and try it in the slot first.
+- The log gives the full size of the model. A long spine may not fit the printer in one piece.
+- A part that touches neither the base nor its neighbours, such as a loose arch, is named in the log and saved in `spine_..._base_loose_parts.stl`.
 
 ## If the result looks wrong
 

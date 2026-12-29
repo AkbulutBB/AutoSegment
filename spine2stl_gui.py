@@ -39,6 +39,20 @@ NUMBERS = {
     "--smooth": ("Smoothing (mm)", 1.0, 0, 3, 0.1),
 }
 
+BASES = {"No base": "", "Slide-in, for the training platform": "slide",
+         "Screw-on, for a wooden board": "board"}
+# option -> (label, default, lowest, highest, step, the base it belongs to or "" for both)
+BASE_NUMBERS = {
+    "--slot-width": ("Slot width", 76, 10, 300, 1, "slide"),
+    "--board-width": ("Plate width, at least", 74, 10, 300, 1, "board"),
+    "--slot-height": ("Slot height", 12, 2, 50, 0.5, "slide"),
+    "--board-thickness": ("Plate thickness", 5, 2, 50, 0.5, "board"),
+    "--slot-clearance": ("Clearance", 0.5, 0, 3, 0.1, "slide"),
+    "--board-hole": ("Screw holes", 4.5, 1, 10, 0.5, "board"),
+    "--base-neck": ("Neck width", 45, 5, 300, 1, ""),
+    "--base-gap": ("Gap under bone", 2, 0, 50, 1, ""),
+}
+
 
 # ------------------------------------------------------------- processes ---
 def start(arguments: list[str]) -> subprocess.Popen:
@@ -114,9 +128,11 @@ class App(ttk.Frame):
         self.series_choice = tk.StringVar(value=LARGEST)
         self.device = tk.StringVar(value=next(iter(DEVICES)))
         self.fused = tk.BooleanVar()
+        self.base = tk.StringVar(value=next(iter(BASES)))
         self.fast = tk.BooleanVar()
         self.reuse = tk.BooleanVar()
-        self.numbers = {k: tk.StringVar(value=str(v[1])) for k, v in NUMBERS.items()}
+        self.base_cells: dict[str, list] = {}
+        self.numbers = {k: tk.StringVar(value=str(v[1])) for k, v in {**NUMBERS, **BASE_NUMBERS}.items()}
         self.status = tk.StringVar(value="Choose a CT to begin.")
 
         root.title("spine2stl: spine CT to 3D-printable vertebrae")
@@ -160,6 +176,22 @@ class App(ttk.Frame):
         ttk.Checkbutton(box, text="Also make one fused piece (joined by discs)",
                         variable=self.fused).grid(row=1, column=0, columnspan=4,
                                                   sticky="w", pady=(6, 0))
+        row = ttk.Frame(box)
+        row.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        ttk.Label(row, text="Base").pack(side="left")
+        choice = ttk.Combobox(row, textvariable=self.base, values=list(BASES), width=32,
+                              state="readonly")
+        choice.pack(side="left", padx=6)
+        choice.bind("<<ComboboxSelected>>", lambda _: self._update_base())
+        self.base_sizes = ttk.Frame(box)
+        for i, (key, (label, _, low, high, step, _)) in enumerate(BASE_NUMBERS.items()):
+            # The sizes of the two bases take turns in the same rows.
+            place = i // 2 if i < 6 else i - 3
+            cells = (ttk.Label(self.base_sizes, text=f"{label} (mm)"),
+                     ttk.Spinbox(self.base_sizes, textvariable=self.numbers[key], from_=low,
+                                 to=high, increment=step, width=6))
+            self.base_cells[key] = [(cell, place, column) for column, cell in enumerate(cells)]
+        self.base_sizes.columnconfigure(0, weight=1)
 
         box = ttk.LabelFrame(side, text="3. Save to", padding=8)
         box.pack(fill="x")
@@ -283,13 +315,32 @@ class App(ttk.Frame):
         if not available:
             self.reuse.set(False)
 
+    def _update_base(self) -> None:
+        """Show only the sizes of the chosen base."""
+        used = self._numbers_used()
+        for key, cells in self.base_cells.items():
+            for cell, row, column in cells:
+                if key in used:
+                    cell.grid(row=row, column=column, sticky="e" if column else "w", pady=1)
+                else:
+                    cell.grid_remove()
+        if BASES[self.base.get()]:
+            self.base_sizes.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        else:
+            self.base_sizes.grid_remove()
+
     def reset(self) -> None:
-        for key, value in NUMBERS.items():
+        for key, value in {**NUMBERS, **BASE_NUMBERS}.items():
             self.numbers[key].set(str(value[1]))
         self.device.set(next(iter(DEVICES)))
         self.fast.set(False)
 
     # --------------------------------------------------------------- run ---
+    def _numbers_used(self) -> dict:
+        """The settings, with the sizes of the chosen base if there is one."""
+        kind = BASES[self.base.get()]
+        return NUMBERS | {k: v[:5] for k, v in BASE_NUMBERS.items() if kind and v[5] in ("", kind)}
+
     def command(self) -> list[str]:
         """Turn the form into arguments; raises ValueError with a readable message."""
         if not self.input.get():
@@ -299,7 +350,7 @@ class App(ttk.Frame):
         arguments = [str(SCRIPT), self.input.get(), "-o", self.output.get().strip(),
                      "--levels", f"{self.first.get()}-{self.last.get()}",
                      "--device", DEVICES[self.device.get()]]
-        for key, (label, _, low, high, _) in NUMBERS.items():
+        for key, (label, _, low, high, _) in self._numbers_used().items():
             try:  # accept a decimal comma
                 value = float(self.numbers[key].get().replace(",", "."))
             except ValueError:
@@ -309,6 +360,8 @@ class App(ttk.Frame):
             arguments += [key, f"{value:g}"]
         if self.series_choice.get() in self.series:
             arguments += ["--series", self.series[self.series_choice.get()]]
+        if kind := BASES[self.base.get()]:
+            arguments += ["--base", kind]
         for flag, variable in (("--fused", self.fused), ("--fast", self.fast),
                                ("--reuse", self.reuse)):
             if variable.get():
@@ -482,22 +535,26 @@ def show_3d(folder: Path, screenshot: Path | None = None) -> None:
     import colorsys
 
     import vtk
-    levels = list(json.loads((folder / "report.json").read_text(encoding="utf-8"))["vertebrae"])
+    report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    levels = list(report["vertebrae"])
     renderer = vtk.vtkRenderer()
     renderer.SetBackground(0.12, 0.13, 0.16)
-    for level in levels:
+    for level in levels + (["base"] if "base" in report else []):
         reader = vtk.vtkSTLReader()
         reader.SetFileName(str(folder / f"{level}.stl"))
         normals = vtk.vtkPolyDataNormals()
         normals.SetInputConnection(reader.GetOutputPort())
-        normals.SetFeatureAngle(80)
+        normals.SetFeatureAngle(30 if level == "base" else 80)
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputConnection(normals.GetOutputPort())
         mapper.ScalarVisibilityOff()
         actor = vtk.vtkActor()
         actor.SetMapper(mapper)
-        hue = (LEVELS.index(level) * 0.381966) % 1.0  # same colours as qc.png
-        actor.GetProperty().SetColor(*colorsys.hsv_to_rgb(hue, 0.55, 0.95))
+        if level == "base":
+            colour = (0.67, 0.67, 0.67)
+        else:  # same colours as qc.png
+            colour = colorsys.hsv_to_rgb((LEVELS.index(level) * 0.381966) % 1.0, 0.55, 0.95)
+        actor.GetProperty().SetColor(*colour)
         renderer.AddActor(actor)
     window = vtk.vtkRenderWindow()
     window.SetSize(900, 800)

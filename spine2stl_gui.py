@@ -27,14 +27,16 @@ TEMP_PREFIX = "_tmp_spine2stl_"  # same as in spine2stl.py
 # Not imported from spine2stl.py: the window must open, and explain, if a package is missing.
 LEVELS = ([f"C{i}" for i in range(1, 8)] + [f"T{i}" for i in range(1, 13)]
           + [f"L{i}" for i in range(1, 6)] + ["S"])
-DEVICES = {"Automatic (GPU if available)": "gpu", "CPU": "cpu", "Apple GPU (mps)": "mps"}
+DEVICES = {"Automatic (GPU if available)": "gpu", "CPU": "cpu"}
+if sys.platform == "darwin":
+    DEVICES["Apple GPU (mps)"] = "mps"
 LARGEST = "Largest series (default)"
 # option -> (label, default, lowest, highest, step)
 NUMBERS = {
     "--threshold": ("Bone threshold (HU)", 150, 0, 1000, 10),
-    "--grow": ("Max outward correction (mm)", 1.5, 0, 5, 0.1),
+    "--grow": ("Max outward correction (mm)", 0.8, 0, 5, 0.1),
     "--voxel": ("Detail (mm)", 0.6, 0.2, 3, 0.1),
-    "--smooth": ("Smoothing (mm)", 0.5, 0, 3, 0.1),
+    "--smooth": ("Smoothing (mm)", 1.0, 0, 3, 0.1),
 }
 
 

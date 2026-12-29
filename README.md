@@ -49,13 +49,15 @@ The first run downloads the AI model. `--reuse` skips the AI step, so trying oth
 
 | Problem | Try |
 |---|---|
-| Holes or missing thin bone (osteoporosis) | `--threshold 100` |
-| Surface too fat, or facets merging in `--fused` | `--threshold 200` or `--grow 0.8` |
-| Ragged endplates | `--grow 0.8` |
+| Holes or missing thin bone (osteoporosis) | `--threshold 100`, then `--grow 1.5` |
+| Surface too fat, or facets merging in `--fused` | `--threshold 200` or `--grow 0.5` |
+| Bumpy surface | `--smooth 1.5` |
+| Fine detail or thin bone lost | `--smooth 0.5` |
 | Neighbours fuse on the print bed | Facets touch when the STLs are loaded together: move them apart, or print each level alone |
 | Tip of a facet has the neighbour's colour | An AI labelling error; no setting fixes it, so correct it in 3D Slicer |
-| Stepped surface | A thinner-slice reconstruction (1 mm or less); `--smooth 0.8` hides some of it |
+| Stepped surface | A thinner-slice reconstruction (1 mm or less) |
 | Wrong series picked | `--series` with an ID from the printed list |
+| GPU not used | Read the first lines of the Progress tab, which say why. A plain `pip install` on Windows gives PyTorch without GPU support: run `pip uninstall torch torchvision`, then install the CUDA build from [pytorch.org](https://pytorch.org/get-started/locally/) |
 | Slow without a GPU | `--fast` (rougher) |
 | Out of memory | Fewer levels, or `--voxel 0.8` |
 

@@ -37,6 +37,7 @@ LABEL_ID = {name: i + 1 for i, name in enumerate(LEVELS)}  # C1=1 ... L5=24, S=2
 TEMP_PREFIX = "_tmp_spine2stl_"
 DISC_ID = 100
 HIP_ID = 101  # never exported; stops the sacrum growing into the ilium
+MIN_PIECE_ML = 0.5  # a detached piece smaller than this is a speck, not bone worth printing
 
 
 class UserError(Exception):
@@ -273,6 +274,16 @@ def largest_component(mask: np.ndarray) -> np.ndarray:
     return parts == sizes.argmax()
 
 
+def sizeable_pieces(mask: np.ndarray, voxel: float) -> list[np.ndarray]:
+    """The largest component, then every other one of at least MIN_PIECE_ML."""
+    parts, n = ndi.label(mask)
+    sizes = np.bincount(parts.ravel(), minlength=n + 1)
+    sizes[0] = 0
+    smallest = MIN_PIECE_ML * 1000 / voxel ** 3
+    order = [int(i) for i in np.argsort(-sizes) if sizes[i] > 0]
+    return [parts == i for rank, i in enumerate(order) if rank == 0 or sizes[i] >= smallest]
+
+
 def close_mask(mask: np.ndarray, radius: float) -> np.ndarray:
     """Morphological closing with a ball (radius in voxels), via distance maps."""
     pad = int(np.ceil(radius)) + 1
@@ -282,14 +293,131 @@ def close_mask(mask: np.ndarray, radius: float) -> np.ndarray:
     return (closed | padded)[(slice(pad, -pad),) * 3]
 
 
+def repair_labels(ct: sitk.Image, labels: sitk.Image, levels: list[str],
+                  cfg: Settings) -> tuple[sitk.Image, list[str]]:
+    """Give stray pieces to the right vertebra. Returns the label map and notes for the user.
+
+    The AI was trained mostly on intact vertebrae. In a pars defect it may leave the loose
+    posterior arch unlabelled or give it to a neighbour. So, for a lumbar level without an arch
+    in the midline, look for one where the next level suggests it should be. Other detached
+    pieces go to the neighbour they are joined to, for example a mislabelled facet tip.
+    """
+    voxel = 0.8
+    present = np.unique(sitk.GetArrayViewFromImage(labels)).tolist()
+    ids = [i for i in LABEL_ID.values() if i in present]
+    grid = make_grid(labels, ids, voxel, margin=15)
+    lab = sitk.GetArrayFromImage(sitk.Resample(
+        labels, grid, sitk.Transform(), sitk.sitkNearestNeighbor, 0))
+    bone = resample(ct, grid, -1000.0) > cfg.threshold
+    smallest = MIN_PIECE_ML * 1000 / voxel ** 3
+    z, y, x = np.ogrid[tuple(slice(0, n) for n in lab.shape)]
+
+    main, stray = {}, {}   # level -> mask; level -> its detached pieces
+    body, arch = {}, {}    # level -> centre (z, y, x) in the midline
+    for i in ids:
+        parts, n = ndi.label(lab == i)
+        sizes = np.bincount(parts.ravel())
+        sizes[0] = 0
+        if not n:
+            continue
+        main[i] = parts == sizes.argmax()
+        stray[i] = [parts == k for k in range(1, n + 1) if k != sizes.argmax()]
+        middle = np.nonzero(main[i])[2].mean()
+        slab, n = ndi.label(main[i] & (np.abs(x - middle) * voxel <= 4))
+        if not n:
+            continue
+        sizes = np.bincount(slab.ravel())
+        sizes[0] = 0
+        body[i] = np.array(ndi.center_of_mass(slab == sizes.argmax()))
+        behind = [np.array(ndi.center_of_mass(slab == k)) for k in range(1, n + 1)
+                  if k != sizes.argmax() and sizes[k] * voxel ** 3 >= 200]
+        behind = [c for c in behind if (c[1] - body[i][1]) * voxel > 15]  # +Y is posterior
+        if behind:
+            arch[i] = behind[0]
+
+    change = np.zeros_like(lab)  # new label + 1; 0 = leave as it is
+    notes: list[str] = []
+    names = {v: k for k, v in LABEL_ID.items()}
+    kept: list[np.ndarray] = []
+    for i in body:
+        guides = [j for j in arch if abs(j - i) <= 2]
+        if i in arch or not names[i].startswith("L") or names[i] not in levels or not guides:
+            continue
+        guide = min(guides, key=lambda j: abs(j - i))
+        expected = body[i] + arch[guide] - body[guide]
+        near = ((z - expected[0]) ** 2 + (y - expected[1]) ** 2
+                + (x - expected[2]) ** 2) * voxel ** 2 <= 35 ** 2
+
+        def plausible(piece: np.ndarray) -> bool:
+            if piece.sum() < smallest or not (piece & near).any():
+                return False
+            centre = np.array(ndi.center_of_mass(piece))
+            return (np.linalg.norm(centre - expected) * voxel <= 25
+                    and abs(centre[2] - body[i][2]) * voxel <= 12
+                    and (centre[1] - body[i][1]) * voxel > 15)
+
+        found = [p for p in stray[i] if plausible(p)]
+        source = "labelled correctly by the AI"
+        if not found:
+            # Bone without a label, away from the thin rim around the labelled bone.
+            clear = ndi.distance_transform_edt(lab == 0, sampling=voxel) > 1.2
+            parts, n = ndi.label(bone & clear & near)
+            sizes = np.bincount(parts.ravel())
+            loose = [parts == k for k in range(1, n + 1) if sizes[k] >= smallest]
+            others = [(p, f"labelled {names[j]} by the AI") for j in (i - 1, i + 1)
+                      for p in stray.get(j, [])]
+            options = [(p, s) for p, s in [(p, "not labelled by the AI") for p in loose] + others
+                       if plausible(p)]
+            if not options:
+                notes.append(f"{names[i]}: no posterior arch was found in the midline. "
+                             "Check for a pars defect, laminectomy or spina bifida.")
+                continue
+            piece, source = max(options, key=lambda o: o[0].sum())
+            if source.startswith("not"):  # take back the rim, then fill the marrow
+                rim = ndi.distance_transform_edt(~piece, sampling=voxel) <= 2.0
+                piece = close_mask(piece | (rim & bone & (lab == 0)), 1.6 / voxel)
+                piece = ndi.binary_fill_holes(piece) & (lab == 0)
+            found = [piece]
+        for piece in found:
+            change[piece] = i + 1
+            kept.append(piece)
+        notes.append(f"{names[i]}: detached posterior arch found and kept "
+                     f"({source}). Compare it with the CT.")
+
+    for i, pieces in stray.items():
+        for piece in pieces:
+            if any((piece & k).any() for k in kept):
+                continue
+            shell = ndi.binary_dilation(piece) & ~piece
+            touch = {j: int((shell & main[j]).sum()) for j in (i - 1, i + 1) if j in main}
+            j = max(touch, key=touch.get, default=None)
+            if j is not None and touch[j] >= 0.15 * shell.sum():
+                change[piece] = j + 1
+                if piece.sum() >= smallest:
+                    notes.append(f"{names[j]}: took over a piece that the AI had labelled "
+                                 f"{names[i]}. Compare it with the CT.")
+    if not change.any():
+        return labels, notes
+    image = sitk.GetImageFromArray(change)
+    image.CopyInformation(grid)
+    moved = sitk.GetArrayFromImage(sitk.Resample(
+        image, labels, sitk.Transform(), sitk.sitkNearestNeighbor, 0))
+    array = sitk.GetArrayFromImage(labels)
+    array[moved > 0] = moved[moved > 0] - 1
+    repaired = sitk.GetImageFromArray(array)
+    repaired.CopyInformation(labels)
+    return repaired, notes
+
+
 def extract_vertebra(ct: sitk.Image, labels: sitk.Image, label: int,
                      cfg: Settings) -> tuple[np.ndarray, sitk.Image]:
     """Sharpened binary mask of one vertebra, on its own isotropic grid."""
     grid = make_grid(labels, [label], cfg.voxel, margin=cfg.grow + 4 * cfg.voxel)
     own = resample(binary(labels, [label]), grid, 0.0) > 0.5
-    own = largest_component(own)
     if not own.any():
         return own, grid
+    pieces = sizeable_pieces(own, cfg.voxel)
+    own = np.logical_or.reduce(pieces)
     # Discs are not competitors: the CT threshold already separates them from bone.
     present = np.unique(sitk.GetArrayViewFromImage(labels))
     rivals = [int(i) for i in present if i not in (0, label, DISC_ID)]
@@ -304,8 +432,16 @@ def extract_vertebra(ct: sitk.Image, labels: sitk.Image, label: int,
         depth = ndi.distance_transform_edt(own, sampling=cfg.voxel)
         mask = ((distance_own <= cfg.grow) & (hu > cfg.threshold)) | (depth > cfg.core)
     # Close pores, then fill sealed marrow cavities. The canal stays open.
-    mask = ndi.binary_fill_holes(close_mask(mask & mine, 1.0 / cfg.voxel) & mine)
-    return largest_component(mask), grid
+    # Detached pieces are treated one by one, so the gap between them is not closed.
+    mask &= mine
+    result = np.zeros_like(own)
+    nearest = (np.argmin([ndi.distance_transform_edt(~p) for p in pieces], axis=0)
+               if len(pieces) > 1 else np.zeros(own.shape, int))
+    for i in range(len(pieces)):
+        zone = mine & (nearest == i)
+        piece = ndi.binary_fill_holes(close_mask(mask & zone, 1.0 / cfg.voxel) & zone)
+        result |= largest_component(piece)
+    return np.logical_or.reduce(sizeable_pieces(result, cfg.voxel)), grid
 
 
 def to_mesh(mask: np.ndarray, grid: sitk.Image, smooth: float) -> trimesh.Trimesh:
@@ -316,9 +452,12 @@ def to_mesh(mask: np.ndarray, grid: sitk.Image, smooth: float) -> trimesh.Trimes
     vertices, faces, _, _ = marching_cubes(field, 0.5)
     vertices = (vertices[:, ::-1] - pad) * voxel + np.asarray(grid.GetOrigin())  # zyx -> xyz
     mesh = trimesh.Trimesh(vertices, faces, process=True)
-    parts = mesh.split(only_watertight=False)
-    if len(parts) > 1:  # drop specks that smoothing pinched off
-        mesh = max(parts, key=lambda m: len(m.faces))
+    with np.errstate(invalid="ignore", divide="ignore"):  # flat specks have no volume
+        parts = mesh.split(only_watertight=False)
+        if len(parts) > 1:  # drop specks, and inner cavities (their volume has the other sign)
+            main = max(parts, key=lambda m: abs(m.volume))
+            mesh = trimesh.util.concatenate([m for m in parts if m is main or (
+                m.volume * main.volume > 0 and abs(m.volume) >= MIN_PIECE_ML * 1000)])
     trimesh.smoothing.filter_taubin(mesh, iterations=10)
     if mesh.volume < 0:
         mesh.invert()
@@ -395,13 +534,16 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
     if not found:
         raise UserError("None of the requested levels were found in this scan.")
 
+    labels, notes = repair_labels(ct, labels, found, cfg)
+    for note in notes:
+        print(f"NOTE: {note}")
     ids = [LABEL_ID[v] for v in found]
     full_grid = make_grid(labels, ids, cfg.voxel, margin=cfg.grow + 5)
     volume = np.zeros(full_grid.GetSize()[::-1], np.uint8)
     printed = np.zeros_like(volume)  # smoothed like the STLs, so the QC shows the real surface
     scene = trimesh.Scene()
     report: dict = {"settings": vars(cfg), "coordinates": "LPS, mm",
-                    "missing": missing, "vertebrae": {}}
+                    "missing": missing, "notes": notes, "vertebrae": {}}
     done: list[str] = []
     for level in found:
         mask, grid = extract_vertebra(ct, labels, LABEL_ID[level], cfg)
@@ -414,7 +556,9 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
         paste(volume, full_grid, mask, grid, LABEL_ID[level])
         paste(printed, full_grid, smoothed(mask, cfg.smooth / cfg.voxel), grid, LABEL_ID[level])
         cut = cut_by_scan_edge(labels, LABEL_ID[level])
+        pieces = mesh.body_count
         report["vertebrae"][level] = {
+            "pieces": pieces,
             "label": LABEL_ID[level], "volume_ml": round(mesh.volume / 1000, 1),
             "size_mm_LR_AP_SI": [round(float(v), 1) for v in mesh.extents],
             "centroid_mm": [round(float(v), 2) for v in mesh.center_mass],
@@ -422,6 +566,7 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
             "cut_by_scan_edge": cut}
         print(f"  {level}: {mesh.volume / 1000:5.1f} mL, "
               f"{'watertight' if mesh.is_watertight else 'NOT WATERTIGHT, repair in your slicer'}"
+              f"{f', IN {pieces} SEPARATE PIECES' if pieces > 1 else ''}"
               f"{', INCOMPLETE (cut by the edge of the scan)' if cut else ''}")
         preview = mesh.copy()
         preview.visual = trimesh.visual.ColorVisuals(

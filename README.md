@@ -63,6 +63,17 @@ Change the sizes in the window, or with `--slot-width`, `--slot-height`, `--slot
 - The log gives the full size of the model. A long spine may not fit the printer in one piece.
 - A part that touches neither the base nor its neighbours, such as a loose arch, is named in the log and saved in `spine_..._base_loose_parts.stl`.
 
+## Make a shareable archive from VerSe
+`verse2archive.py` turns cases of the public [VerSe](https://github.com/anjany/verse) dataset
+into DICOM slices plus one STL per vertebra, using the supplied masks instead of the AI:
+
+    python verse2archive.py dataset-verse20test --list
+    python verse2archive.py dataset-verse20test -o archive --cases sub-verse582
+
+Every case is checked: the slices keep the original grey values, and the models must lie on
+the masks. VerSe is licensed CC BY-SA 4.0. Keep `LICENCE_AND_CREDIT.txt` with the files, and
+pass adapted versions on under the same licence. Do not commit the output to this repository.
+
 ## If the result looks wrong
 
 | Problem | Try |

@@ -4,6 +4,7 @@
     python spine2stl.py my_dicom_folder -o out --levels L1-L5
     python spine2stl.py scan.nii.gz     -o out --levels T12-S --fused
     python spine2stl.py scan.nii.gz     -o out --levels L1-S  --base slide
+    python spine2stl.py my_dicom_folder -o out --levels L1-L5 --dicom
 
 Steps
   1. Load a DICOM folder or a NIfTI/NRRD file.
@@ -32,6 +33,8 @@ import SimpleITK as sitk
 import trimesh
 from scipy import ndimage as ndi
 from skimage.measure import marching_cubes
+
+import stl2dicom
 
 LEVELS = ([f"C{i}" for i in range(1, 8)] + [f"T{i}" for i in range(1, 13)]
           + [f"L{i}" for i in range(1, 6)] + ["S"])
@@ -916,6 +919,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="width of the part that meets the spine, mm [%(default)s]")
     p.add_argument("--base-gap", type=float, default=b.gap,
                    help="plate to lowest bone, mm [%(default)s]")
+    p.add_argument("--dicom", action="store_true",
+                   help="also save a synthetic CT made from the models, as DICOM slices that "
+                        "line up with them (see stl2dicom.py)")
     p.add_argument("--fast", action="store_true", help="3 mm AI model: quicker, rougher")
     p.add_argument("--device", default="gpu", help="gpu (falls back to cpu), cpu or mps")
     p.add_argument("--series", help="DICOM SeriesInstanceUID to use")
@@ -975,7 +981,14 @@ def main(argv: list[str] | None = None) -> int:
             labels = segment(ct, levels, a.output, fast=a.fast, device=a.device, discs=fused)
             sitk.WriteImage(labels, str(saved), useCompression=True)
         print("Building models...")
-        build(ct, labels, levels, a.output, cfg, fused=fused, base=base)
+        report = build(ct, labels, levels, a.output, cfg, fused=fused, base=base)
+        if a.dicom:
+            models = [a.output / f"{level}.stl" for level in report["vertebrae"]]
+            try:
+                stl2dicom.convert(models, a.output / "synthetic_ct",
+                                  stl2dicom.Phantom(voxel=a.voxel))
+            except stl2dicom.ModelError as error:
+                raise UserError(f"The models are ready, but not the synthetic CT. {error}") from None
     except UserError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

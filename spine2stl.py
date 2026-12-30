@@ -4,6 +4,7 @@
     python spine2stl.py my_dicom_folder -o out --levels L1-L5
     python spine2stl.py scan.nii.gz     -o out --levels T12-S --fused
     python spine2stl.py scan.nii.gz     -o out --levels L1-S  --base slide
+    python spine2stl.py my_dicom_folder -o out --levels L1-S  --pelvis --xray
     python spine2stl.py my_dicom_folder -o out --levels L1-L5 --dicom
 
 Steps
@@ -35,13 +36,15 @@ from scipy import ndimage as ndi
 from skimage.measure import marching_cubes
 
 import stl2dicom
+import stl2xray
 
 LEVELS = ([f"C{i}" for i in range(1, 8)] + [f"T{i}" for i in range(1, 13)]
           + [f"L{i}" for i in range(1, 6)] + ["S"])
 LABEL_ID = {name: i + 1 for i, name in enumerate(LEVELS)}  # C1=1 ... L5=24, S=25
 TEMP_PREFIX = "_tmp_spine2stl_"
+PELVIS_ID = {"Ilium_left": 26, "Ilium_right": 27}  # the patient's left and right
+ALL_ID = {**LABEL_ID, **PELVIS_ID}
 DISC_ID = 100
-HIP_ID = 101  # never exported; stops the sacrum growing into the ilium
 MIN_PIECE_ML = 0.5  # a detached piece smaller than this is a speck, not bone worth printing
 
 
@@ -57,6 +60,8 @@ class Settings:
     voxel: float = 0.6         # mm, isotropic working resolution
     smooth: float = 1.0        # mm, Gaussian sigma applied before meshing
     refine: bool = True
+    pelvis_front: float = 30.0  # mm of ilium kept in front of the sacroiliac joint
+    pelvis_below: float = 10.0  # mm of ilium kept below the sacroiliac joint
 
 
 @dataclass
@@ -229,6 +234,7 @@ def segment(ct: sitk.Image, levels: list[str], out: Path, *, fast: bool,
 
     # Neighbours are segmented too, so touching facets are split in the right place.
     wanted: set[str] = set()
+    levels = [v for v in levels if v in LABEL_ID]  # the hip bones come with the sacrum
     for level in levels:
         i = LEVELS.index(level)
         wanted.update(LEVELS[max(0, i - 1):i + 2])
@@ -241,7 +247,9 @@ def segment(ct: sitk.Image, levels: list[str], out: Path, *, fast: bool,
         else:
             names[f"vertebrae_{level}"] = LABEL_ID[level]
     if "S" in levels:
-        names.update({"hip_left": HIP_ID, "hip_right": HIP_ID})
+        # Always labelled with the sacrum, because they stop it growing into the ilium.
+        names.update({"hip_left": PELVIS_ID["Ilium_left"],
+                      "hip_right": PELVIS_ID["Ilium_right"]})
 
     labels = np.zeros(ct.GetSize()[::-1], np.uint8)
     # The scan copy lives in a private folder that is removed even if the AI step fails.
@@ -332,6 +340,55 @@ def close_mask(mask: np.ndarray, radius: float) -> np.ndarray:
     dilated = ndi.distance_transform_edt(~padded) <= radius
     closed = ndi.distance_transform_edt(dilated) > radius
     return (closed | padded)[(slice(pad, -pad),) * 3]
+
+
+def keep_posterior_ilium(labels: sitk.Image, cfg: Settings) -> tuple[sitk.Image, list[str]]:
+    """Cut both hip bones to the part around the sacroiliac joint, with two flat cuts.
+
+    One cut is coronal, in front of the joint, and one is axial, below it. The joint is where
+    the hip bone lies within 6 mm of the sacrum. The line between the two joints sets what is
+    sideways, so both sides are cut alike when the patient lies rotated or tilted in the
+    scanner. Returns the label map and notes for the user.
+    """
+    array = sitk.GetArrayFromImage(labels)
+    sacrum = array == LABEL_ID["S"]
+    notes: list[str] = []
+    if not sacrum.any():
+        array[np.isin(array, list(PELVIS_ID.values()))] = 0
+        notes.append("The ilium was left out, because the sacrum was not found.")
+    else:
+        # Position (z, y, x) -> mm in LPS; works for any orientation of the scan.
+        to_mm = (np.array(labels.GetDirection()).reshape(3, 3) * labels.GetSpacing())[:, ::-1]
+        spacing = labels.GetSpacing()[::-1]
+        found = ndi.find_objects(sacrum.astype(np.uint8))[0]
+        near = tuple(slice(max(0, a.start - 20), a.stop + 20) for a in found)
+        close = ndi.distance_transform_edt(~sacrum[near], sampling=spacing) <= 6
+        joints = {}
+        for name, label in PELVIS_ID.items():
+            joint = np.argwhere(close & (array[near] == label)) + [a.start for a in near]
+            if len(joint) * np.prod(spacing) >= 1000:
+                joints[label] = joint @ to_mm.T
+            else:
+                notes.append(f"{name}: no sacroiliac joint was found, so it was left out.")
+        left = np.array([1.0, 0, 0])
+        if len(joints) == 2:
+            centres = [np.median(joint, axis=0) for joint in joints.values()]
+            left = (centres[0] - centres[1]) / np.linalg.norm(centres[0] - centres[1])
+        up = np.array([0, 0, 1.0]) - left[2] * left
+        up /= np.linalg.norm(up)
+        back = np.cross(up, left)
+        for label in PELVIS_ID.values():
+            hip = np.argwhere(array == label)
+            array[array == label] = 0
+            if label in joints:
+                # Percentiles, so that a few stray voxels cannot move a cut.
+                front = np.percentile(joints[label] @ back, 1) - cfg.pelvis_front
+                low = np.percentile(joints[label] @ up, 1) - cfg.pelvis_below
+                keep = hip[(hip @ (back @ to_mm) >= front) & (hip @ (up @ to_mm) >= low)]
+                array[tuple(keep.T)] = label
+    cut = sitk.GetImageFromArray(array)
+    cut.CopyInformation(labels)
+    return cut, notes
 
 
 def repair_labels(ct: sitk.Image, labels: sitk.Image, levels: list[str],
@@ -522,7 +579,7 @@ def paste(target: np.ndarray, target_grid: sitk.Image, mask: np.ndarray,
 # ---------------------------------------------------------------- outputs ---
 def level_colour(level: str) -> tuple[float, float, float]:
     import colorsys
-    i = LEVELS.index(level)
+    i = ALL_ID[level] - 1
     return colorsys.hsv_to_rgb((i * 0.381966) % 1.0, 0.55, 0.95)
 
 
@@ -537,23 +594,25 @@ def write_qc(ct: sitk.Image, volume: np.ndarray, grid: sitk.Image,
     hu = resample(ct, grid, -1000.0)
     x = int(np.median(np.nonzero(volume)[2]))
     y = int(np.median(np.nonzero(volume)[1]))
-    middle = LABEL_ID[levels[len(levels) // 2]]
+    spine = [v for v in levels if v in LABEL_ID] or levels
+    middle = ALL_ID[spine[len(spine) // 2]]
     z = int(np.median(np.nonzero(volume == middle)[0]))
     views = [("Sagittal", hu[:, :, x], volume[:, :, x], "lower", ("A", "P")),
              ("Coronal", hu[:, y, :], volume[:, y, :], "lower", ("R", "L")),
-             (f"Axial ({levels[len(levels) // 2]})", hu[z], volume[z], "upper", ("R", "L"))]
+             (f"Axial ({spine[len(spine) // 2]})", hu[z], volume[z], "upper", ("R", "L"))]
     fig, axes = plt.subplots(1, 3, figsize=(15, 6.5), facecolor="white")
     for ax, (title, image, lab, origin, sides) in zip(axes, views):
         ax.imshow(image, cmap="gray", vmin=-200, vmax=800, origin=origin)
         for level in levels:
-            m = lab == LABEL_ID[level]
+            m = lab == ALL_ID[level]
             if m.any():
                 ax.contour(m, [0.5], colors=[level_colour(level)], linewidths=1.3)
         for side, xpos, ha in zip(sides, (0.02, 0.98), ("left", "right")):
             ax.text(xpos, 0.5, side, transform=ax.transAxes, color="yellow", ha=ha)
         ax.set_title(title)
         ax.axis("off")
-    fig.legend(handles=[Line2D([], [], color=level_colour(v), lw=3, label=v) for v in levels],
+    fig.legend(handles=[Line2D([], [], color=level_colour(v), lw=3, label=v.replace("_", " "))
+                        for v in levels],
                loc="lower center", ncol=min(len(levels), 13), frameon=False)
     fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)
@@ -567,8 +626,11 @@ def cut_by_scan_edge(labels: sitk.Image, label: int) -> bool:
 def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
           cfg: Settings, fused: bool = False, base: Base | None = None) -> dict:
     """Turn a CT and a label map into STL files plus the supporting outputs."""
+    trimmed: list[str] = []
+    if any(v in PELVIS_ID for v in levels):
+        labels, trimmed = keep_posterior_ilium(labels, cfg)
     present = set(np.unique(sitk.GetArrayViewFromImage(labels)).tolist())
-    found = [v for v in levels if LABEL_ID[v] in present]
+    found = [v for v in levels if ALL_ID[v] in present]
     missing = [v for v in levels if v not in found]
     if missing:
         print(f"Not found in this scan: {', '.join(missing)}")
@@ -576,9 +638,10 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
         raise UserError("None of the requested levels were found in this scan.")
 
     labels, notes = repair_labels(ct, labels, found, cfg)
+    notes = trimmed + notes
     for note in notes:
         print(f"NOTE: {note}")
-    ids = [LABEL_ID[v] for v in found]
+    ids = [ALL_ID[v] for v in found]
     full_grid = make_grid(labels, ids, cfg.voxel, margin=cfg.grow + 5)
     volume = np.zeros(full_grid.GetSize()[::-1], np.uint8)
     printed = np.zeros_like(volume)  # smoothed like the STLs, so the QC shows the real surface
@@ -587,20 +650,20 @@ def build(ct: sitk.Image, labels: sitk.Image, levels: list[str], out: Path,
                     "missing": missing, "notes": notes, "vertebrae": {}}
     done: list[str] = []
     for level in found:
-        mask, grid = extract_vertebra(ct, labels, LABEL_ID[level], cfg)
+        mask, grid = extract_vertebra(ct, labels, ALL_ID[level], cfg)
         if mask.sum() * cfg.voxel ** 3 < 500:  # < 0.5 mL: a sliver, not a vertebra
             print(f"  {level}: only a fragment is visible, skipped")
             report["missing"].append(level)
             continue
         mesh = to_mesh(mask, grid, cfg.smooth)
         mesh.export(out / f"{level}.stl")
-        paste(volume, full_grid, mask, grid, LABEL_ID[level])
-        paste(printed, full_grid, smoothed(mask, cfg.smooth / cfg.voxel), grid, LABEL_ID[level])
-        cut = cut_by_scan_edge(labels, LABEL_ID[level])
+        paste(volume, full_grid, mask, grid, ALL_ID[level])
+        paste(printed, full_grid, smoothed(mask, cfg.smooth / cfg.voxel), grid, ALL_ID[level])
+        cut = cut_by_scan_edge(labels, ALL_ID[level])
         pieces = mesh.body_count
         report["vertebrae"][level] = {
             "pieces": pieces,
-            "label": LABEL_ID[level], "volume_ml": round(mesh.volume / 1000, 1),
+            "label": ALL_ID[level], "volume_ml": round(mesh.volume / 1000, 1),
             "size_mm_LR_AP_SI": [round(float(v), 1) for v in mesh.extents],
             "centroid_mm": [round(float(v), 2) for v in mesh.center_mass],
             "faces": len(mesh.faces), "watertight": bool(mesh.is_watertight),
@@ -645,7 +708,14 @@ def fuse(labels: sitk.Image, volume: np.ndarray, grid: sitk.Image, cfg: Settings
     parts, n = ndi.label(disc)
     keep = [i for i in range(1, n + 1)
             if len(set(np.unique(volume[parts == i]).tolist()) - {0}) >= 2]
-    return ndi.binary_fill_holes(bone | np.isin(parts, keep))
+    joined = np.isin(parts, keep)
+    for label in PELVIS_ID.values():  # the sacroiliac joint is a thin gap: bridge it
+        ilium, sacrum = volume == label, volume == LABEL_ID["S"]
+        if ilium.any() and sacrum.any():
+            joined |= ((ndi.distance_transform_edt(~ilium, sampling=cfg.voxel) <= 3)
+                       & (ndi.distance_transform_edt(~sacrum, sampling=cfg.voxel) <= 3))
+    parts = ndi.label(bone | joined)[0]  # a bridge can leave specks that touch no bone
+    return ndi.binary_fill_holes(np.isin(parts, np.unique(parts[bone])))
 
 
 def write_fused(solid: np.ndarray, grid: sitk.Image, out: Path, cfg: Settings) -> int:
@@ -797,7 +867,8 @@ def write_base(solid: np.ndarray, volume: np.ndarray, grid: sitk.Image, out: Pat
 
     origin = np.asarray(grid.GetOrigin())
     levels = {int(i): np.argwhere(volume == i)[:, ::-1] * cfg.voxel + origin
-              for i in np.unique(volume[volume > 0])}
+              for i in np.unique(volume[volume > 0])
+              if i not in PELVIS_ID.values()}  # the ilium must not steer the base
     turn = base_frame(levels, base.neck / 2)
 
     # Every sizeable piece takes part: the base also holds vertebrae that no disc joins.
@@ -858,7 +929,7 @@ def write_base(solid: np.ndarray, volume: np.ndarray, grid: sitk.Image, out: Pat
     loose = [to_trimesh(b) for b in parts
              if b is not joined and b.volume() >= MIN_PIECE_ML * 1000]
     back = np.linalg.inv(move)
-    names = {v: k for k, v in LABEL_ID.items()}
+    names = {v: k for k, v in ALL_ID.items()}
     owners = []
     for part in loose:
         at = trimesh.transform_points(part.vertices, back)
@@ -899,6 +970,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("input", type=Path, help="DICOM folder, or .nii.gz / .nrrd file")
     p.add_argument("-o", "--output", type=Path, help="folder for the results")
     p.add_argument("--levels", default="L1-L5", help="e.g. L1-L5, T12-S, C1,C2, all")
+    p.add_argument("--pelvis", action="store_true",
+                   help="add the posterior ilium of both sides, and the sacrum")
+    p.add_argument("--pelvis-front", type=float, default=d.pelvis_front,
+                   help="ilium kept in front of the sacroiliac joint, mm [%(default)s]")
+    p.add_argument("--pelvis-below", type=float, default=d.pelvis_below,
+                   help="ilium kept below the sacroiliac joint, mm [%(default)s]")
     p.add_argument("--fused", action="store_true", help="also save one piece joined by discs")
     p.add_argument("--base", choices=("slide", "board"),
                    help="also save the fused piece on a base: 'slide' fits the slot of a training "
@@ -922,6 +999,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dicom", action="store_true",
                    help="also save a synthetic CT made from the models, as DICOM slices that "
                         "line up with them (see stl2dicom.py)")
+    p.add_argument("--xray", action="store_true",
+                   help="also save simulated AP and lateral X-rays of the models; with "
+                        "'--base slide' also the files for FluoroSim (see stl2xray.py)")
     p.add_argument("--fast", action="store_true", help="3 mm AI model: quicker, rougher")
     p.add_argument("--device", default="gpu", help="gpu (falls back to cpu), cpu or mps")
     p.add_argument("--series", help="DICOM SeriesInstanceUID to use")
@@ -947,6 +1027,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not 0.2 <= a.voxel <= 3:
             raise UserError("--voxel must be between 0.2 and 3 mm.")
+        if min(a.pelvis_front, a.pelvis_below) < 0:
+            raise UserError("--pelvis-front and --pelvis-below cannot be negative.")
+        if a.xray:
+            try:
+                stl2xray.load_renderer()  # say so before the slow AI step
+            except stl2dicom.ModelError as error:
+                raise UserError(str(error)) from None
         if a.grow < 0 or a.smooth < 0:
             raise UserError("--grow and --smooth cannot be negative.")
         base = None
@@ -958,8 +1045,11 @@ def main(argv: list[str] | None = None) -> int:
             base.check()
         fused = a.fused or base is not None  # the base carries the fused spine
         levels = parse_levels(a.levels)
+        if a.pelvis:
+            levels = [v for v in levels if v != "S"] + ["S", *PELVIS_ID]
         cfg = Settings(threshold=a.threshold, grow=a.grow, voxel=a.voxel,
-                       smooth=a.smooth, refine=not a.no_refine)
+                       smooth=a.smooth, refine=not a.no_refine,
+                       pelvis_front=a.pelvis_front, pelvis_below=a.pelvis_below)
         ct = load_ct(a.input, a.series)
         a.output.mkdir(parents=True, exist_ok=True)
         saved = a.output / "ai_labels.nii.gz"
@@ -972,6 +1062,10 @@ def main(argv: list[str] | None = None) -> int:
                     and np.allclose(labels.GetSpacing(), ct.GetSpacing(), atol=1e-3))
             if not same:
                 raise UserError("The saved AI result belongs to a different scan.")
+            if a.pelvis and not np.isin(sitk.GetArrayViewFromImage(labels),
+                                        list(PELVIS_ID.values())).any():
+                raise UserError("The saved AI result has no ilium, which the pelvis needs. "
+                                "Run once without reusing it.")
             if fused and not (sitk.GetArrayViewFromImage(labels) == DISC_ID).any():
                 raise UserError("The saved AI result has no discs, which the fused piece "
                                 "and the base need. Run once without reusing it.")
@@ -989,6 +1083,12 @@ def main(argv: list[str] | None = None) -> int:
                                   stl2dicom.Phantom(voxel=a.voxel))
             except stl2dicom.ModelError as error:
                 raise UserError(f"The models are ready, but not the synthetic CT. {error}") from None
+        if a.xray:
+            try:
+                stl2xray.convert(a.output.resolve(), [], a.output.resolve() / "xray",
+                                 stl2xray.Beam())
+            except stl2dicom.ModelError as error:
+                raise UserError(f"The models are ready, but not the X-rays. {error}") from None
     except UserError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

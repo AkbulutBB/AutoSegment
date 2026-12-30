@@ -24,7 +24,7 @@ pip install -r requirements.txt
 python spine2stl_gui.py
 ```
 
-Choose the scan, the series and the vertebrae, then press **Create models**. When it finishes, the CT with outlines opens for checking, and **View in 3D** shows the models. Keep `spine2stl_gui.py`, `spine2stl.py` and `stl2dicom.py` in the same folder. On Linux, Tk may need installing first (`sudo apt install python3-tk`).
+Choose the scan, the series and the vertebrae, then press **Create models**. When it finishes, the CT with outlines opens for checking, and **View in 3D** shows the models. Keep the four `.py` files in the same folder. On Linux, Tk may need installing first (`sudo apt install python3-tk`).
 
 ## Use the command line
 
@@ -34,6 +34,7 @@ python spine2stl.py my_dicom_folder -o out --levels L3-S --fused
 python spine2stl.py my_dicom_folder -o out --levels L1-L5 --reuse --threshold 120
 python spine2stl.py my_dicom_folder -o out --levels L1-S --base slide
 python spine2stl.py my_dicom_folder -o out --levels T1-S --base board
+python spine2stl.py my_dicom_folder -o out --levels L1-S --pelvis --xray
 python spine2stl.py my_dicom_folder -o out --levels L1-L5 --dicom
 ```
 
@@ -42,13 +43,25 @@ The first run downloads the AI model. `--reuse` skips the AI step, so trying oth
 | Output | Purpose |
 |---|---|
 | `L1.stl`, `L2.stl`, ... | One vertebra each, in mm, sharing one coordinate system |
+| `Ilium_left.stl`, `Ilium_right.stl` | Posterior pelvis (`--pelvis`), on the patient's left and right |
 | `spine_fused.stl` | One piece joined through the discs (`--fused`) |
 | `spine_slide_base.stl`, `spine_board_base.stl` | The fused piece on a base (`--base`), lying flat. `base.stl` is the last base alone, in the coordinates of the vertebrae |
 | `synthetic_ct/`, `synthetic_ct_check.png` | DICOM slices made from the models (`--dicom`), and an image to check them |
+| `xray/` | AP and lateral X-rays made from the models (`--xray`), and `xray_check.png` to check them |
 | `qc.png` | CT with outlines. **Check this before printing.** |
 | `preview.glb` | Coloured 3D view |
-| `labels.nii.gz`, `report.json` | Label map, centroids and sizes, for other software. C1=1 ... C7=7, T1=8 ... T12=19, L1=20 ... L5=24, S=25 |
+| `labels.nii.gz`, `report.json` | Label map, centroids and sizes, for other software. C1=1 ... C7=7, T1=8 ... T12=19, L1=20 ... L5=24, S=25, left ilium=26, right ilium=27 |
 | `ai_labels.nii.gz` | Unrefined AI result, used by `--reuse` |
+
+## Add the posterior pelvis
+
+Tick **Add the posterior pelvis**, or use `--pelvis`. This gives the whole sacrum and, on each side, the part of the ilium around the sacroiliac joint, for example for S2AI and iliac screws. The ilium is cut flat 30 mm in front of the joint and 10 mm below it. Change this with `--pelvis-front` and `--pelvis-below`.
+
+- The scan must show the whole sacrum. A bone that the scan cuts off is marked INCOMPLETE in the log.
+- The middle of the iliac wing is paper-thin in some people and may show a small hole.
+- In the fused piece, the sacroiliac joints are bridged, so that the pelvis holds together.
+- An AI result saved by an earlier version has no separate ilium. Run once without `--reuse`.
+- The ilium is much wider than the slide-in base. Check that it clears the walls of your platform, and raise the spine with `--base-gap` if it does not.
 
 ## Put the spine on a base
 
@@ -65,9 +78,33 @@ Change the sizes in the window, or with `--slot-width`, `--slot-height`, `--slot
 - The log gives the full size of the model. A long spine may not fit the printer in one piece.
 - A part that touches neither the base nor its neighbours, such as a loose arch, is named in the log and saved in `spine_..._base_loose_parts.stl`.
 
+## Make X-rays (AP and lateral)
+
+Tick **Also make X-rays** before a run, press **X-rays...** to use STL files you already have, or use the command line:
+
+```
+python stl2xray.py out -o xray                 (the bones in a results folder)
+python stl2xray.py L4.stl L5.stl -o xray
+```
+
+![Simulated X-rays](docs/xray_example.png)
+
+*Made from a scan of the [CT COLONOGRAPHY collection](https://doi.org/10.7937/K9/TCIA.2015.NWTESAY1) (The Cancer Imaging Archive, CC BY 3.0).*
+
+The images use the renderer ([gVXR](https://gvirtualxray.sourceforge.io/)), views, beam and bone densities of [FluoroSim](https://github.com/AkbulutBB/FluoroSim): 80 keV, source 1000 mm from the spine, a 1 mm cortical shell of 1.92 g/cm3 and a core of 0.35 g/cm3.
+
+- **AP is seen from behind**, as in FluoroSim: the patient's left is on the left of the image. Mirror it for the usual radiograph layout.
+- A patient who lay rotated in the scanner gives a slightly rotated AP view.
+- **They show bone only.** The cut edges of the ilium show as straight bright lines. There are no soft tissues, discs or scatter, and the densities are assumed, not taken from the CT.
+- `xray.json` holds a 3 x 4 matrix for each view that turns a point in the CT (mm, LPS) into a pixel. Multiply it by (x, y, z, 1) and divide the first two results by the third.
+- The core looks paler than in FluoroSim. FluoroSim lets gVXR add up the shell and the core, and gVXR 2.1 then counts the core about 2.5 times. `--cancellous 0.9` gives the FluoroSim look.
+- gVXR needs a graphics card with OpenGL and has no package for macOS.
+
+**For FluoroSim:** with `--base slide`, the folder `xray/fluorosim` holds the spine to print, its shell and core in FluoroSim's coordinates, and `config_values.txt` with the settings to change.
+
 ## Turn STL files into a synthetic CT (DICOM)
 
-This makes a DICOM slice series from the models, in the same coordinates, so both can be shared and opened together. Tick **Also make a synthetic CT** before a run, press **Turn existing STL files into DICOM...**, or use the command line:
+This makes a DICOM slice series from the models, in the same coordinates, so both can be shared and opened together. Tick **Also make a synthetic CT** before a run, press **DICOM...** to use STL files you already have, or use the command line:
 
 ```
 python stl2dicom.py out -o synthetic_ct              (the vertebrae in a results folder)
@@ -108,7 +145,7 @@ python stl2dicom.py L4.stl L5.stl -o synthetic_ct
 
 ## Credits
 
-Cite TotalSegmentator (Wasserthal et al., Radiology: Artificial Intelligence, 2023) and nnU-Net (Isensee et al., Nature Methods, 2021). Only their openly licensed (Apache-2.0) tasks `total` and `vertebrae_body` are used.
+Cite TotalSegmentator (Wasserthal et al., Radiology: Artificial Intelligence, 2023) and nnU-Net (Isensee et al., Nature Methods, 2021). Only their openly licensed (Apache-2.0) tasks `total` and `vertebrae_body` are used. For the X-rays, cite gVirtualXray (Vidal et al.).
 
 ## Licence
 

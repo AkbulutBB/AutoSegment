@@ -24,10 +24,12 @@ from tkinter import filedialog, messagebox, ttk
 
 SCRIPT = Path(__file__).resolve().with_name("spine2stl.py")
 TO_DICOM = SCRIPT.with_name("stl2dicom.py")
+TO_XRAY = SCRIPT.with_name("stl2xray.py")
 TEMP_PREFIX = "_tmp_spine2stl_"  # same as in spine2stl.py
 # Not imported from spine2stl.py: the window must open, and explain, if a package is missing.
 LEVELS = ([f"C{i}" for i in range(1, 8)] + [f"T{i}" for i in range(1, 13)]
           + [f"L{i}" for i in range(1, 6)] + ["S"])
+PELVIS = ["Ilium_left", "Ilium_right"]
 DEVICES = {"Automatic (GPU if available)": "gpu", "CPU": "cpu"}
 if sys.platform == "darwin":
     DEVICES["Apple GPU (mps)"] = "mps"
@@ -121,7 +123,6 @@ class App(ttk.Frame):
         self.result: Path | None = None
         self.check: Path | None = None  # the image to show when the run finishes
         self.series: dict[str, str] = {}
-        self.qc_image = self.qc_photo = None
 
         self.input = tk.StringVar()
         self.output = tk.StringVar()
@@ -129,9 +130,11 @@ class App(ttk.Frame):
         self.last = tk.StringVar(value="L5")
         self.series_choice = tk.StringVar(value=LARGEST)
         self.device = tk.StringVar(value=next(iter(DEVICES)))
+        self.pelvis = tk.BooleanVar()
         self.fused = tk.BooleanVar()
         self.base = tk.StringVar(value=next(iter(BASES)))
         self.dicom = tk.BooleanVar()
+        self.xray = tk.BooleanVar()
         self.fast = tk.BooleanVar()
         self.reuse = tk.BooleanVar()
         self.base_cells: dict[str, list] = {}
@@ -176,11 +179,13 @@ class App(ttk.Frame):
         ttk.Label(box, text="to").grid(row=0, column=2)
         ttk.Combobox(box, textvariable=self.last, values=LEVELS, width=5,
                      state="readonly").grid(row=0, column=3, padx=6)
+        ttk.Checkbutton(box, text="Add the posterior pelvis (sacrum and ilium)",
+                        variable=self.pelvis).grid(row=1, column=0, columnspan=4,
+                                                   sticky="w", pady=(6, 0))
         ttk.Checkbutton(box, text="Also make one fused piece (joined by discs)",
-                        variable=self.fused).grid(row=1, column=0, columnspan=4,
-                                                  sticky="w", pady=(6, 0))
+                        variable=self.fused).grid(row=2, column=0, columnspan=4, sticky="w")
         row = ttk.Frame(box)
-        row.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        row.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(6, 0))
         ttk.Label(row, text="Base").pack(side="left")
         choice = ttk.Combobox(row, textvariable=self.base, values=list(BASES), width=32,
                               state="readonly")
@@ -206,6 +211,8 @@ class App(ttk.Frame):
         self.reuse_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
         ttk.Checkbutton(box, text="Also make a synthetic CT (DICOM) of the models",
                         variable=self.dicom).grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(box, text="Also make X-rays (AP and lateral, as in FluoroSim)",
+                        variable=self.xray).grid(row=3, column=0, columnspan=2, sticky="w")
         box.columnconfigure(0, weight=1)
 
         box = ttk.LabelFrame(side, text="Settings (defaults are fine)", padding=8)
@@ -228,9 +235,17 @@ class App(ttk.Frame):
         self.run_button.pack(side="left", fill="x", expand=True)
         self.cancel_button = ttk.Button(row, text="Cancel", command=self.cancel, state="disabled")
         self.cancel_button.pack(side="left", padx=(6, 0))
-        self.convert_button = ttk.Button(side, text="Turn existing STL files into DICOM...",
-                                         command=self.convert)
-        self.convert_button.pack(fill="x", pady=(6, 0))
+        row = ttk.Frame(side)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Label(row, text="Existing STL files to").pack(side="left")
+        self.convert_button = ttk.Button(
+            row, text="DICOM...", command=lambda: self.convert(
+                TO_DICOM, "synthetic_ct", "{0}_check.png", "Making the synthetic CT..."))
+        self.xray_button = ttk.Button(
+            row, text="X-rays...", command=lambda: self.convert(
+                TO_XRAY, "xray", "{0}/xray_check.png", "Making the X-rays..."))
+        for button in (self.convert_button, self.xray_button):
+            button.pack(side="left", fill="x", expand=True, padx=(6, 0))
         ttk.Label(side, text="Education and simulation only. Not for clinical use.",
                   foreground="#a03020").pack(anchor="w", pady=(8, 0))
 
@@ -250,10 +265,11 @@ class App(ttk.Frame):
         self.log.pack(fill="both", expand=True)
         self.tabs.add(page, text="Progress")
 
-        self.qc = tk.Label(self.tabs, background="white",
-                           text="The CT with outlines appears here when a run finishes.")
-        self.qc.bind("<Configure>", lambda _: self._draw_qc())
-        self.tabs.add(self.qc, text="Check before printing")
+        self.images: dict[tk.Label, list] = {}  # label -> [picture, the copy on the screen]
+        self.qc = self._add_image_tab(
+            "Check before printing", "The CT with outlines appears here when a run finishes.")
+        self.xrays = self._add_image_tab(
+            "X-rays", "Tick \"Also make X-rays\" before a run to see them here.")
 
         foot = ttk.Frame(main)
         foot.grid(row=1, column=0, sticky="ew", pady=(8, 0))
@@ -266,6 +282,13 @@ class App(ttk.Frame):
         self.open_button = ttk.Button(foot, text="Open folder", state="disabled",
                                       command=lambda: open_folder(self.result))
         self.open_button.grid(row=0, column=3)
+
+    def _add_image_tab(self, title: str, text: str) -> tk.Label:
+        label = tk.Label(self.tabs, background="white", text=text)
+        label.bind("<Configure>", lambda _: self._draw(label))
+        self.images[label] = [None, None]
+        self.tabs.add(label, text=title)
+        return label
 
     # ------------------------------------------------------------- input ---
     def pick_folder(self) -> None:
@@ -333,7 +356,7 @@ class App(ttk.Frame):
                 else:
                     cell.grid_remove()
         if BASES[self.base.get()]:
-            self.base_sizes.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+            self.base_sizes.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         else:
             self.base_sizes.grid_remove()
 
@@ -370,8 +393,9 @@ class App(ttk.Frame):
             arguments += ["--series", self.series[self.series_choice.get()]]
         if kind := BASES[self.base.get()]:
             arguments += ["--base", kind]
-        for flag, variable in (("--fused", self.fused), ("--fast", self.fast),
-                               ("--reuse", self.reuse), ("--dicom", self.dicom)):
+        for flag, variable in (("--pelvis", self.pelvis), ("--fused", self.fused),
+                               ("--fast", self.fast), ("--reuse", self.reuse),
+                               ("--dicom", self.dicom), ("--xray", self.xray)):
             if variable.get():
                 arguments.append(flag)
         return arguments
@@ -392,8 +416,8 @@ class App(ttk.Frame):
         self._launch(arguments, output, output / "qc.png",
                      "Working... this can take several minutes without a GPU.")
 
-    def convert(self) -> None:
-        """STL files that already exist -> a synthetic CT in a new folder next to them."""
+    def convert(self, script: Path, name: str, check: str, status: str) -> None:
+        """STL files that already exist -> a synthetic CT or X-rays, in a new folder beside them."""
         if self.process:
             return
         chosen = filedialog.askopenfilenames(
@@ -401,19 +425,20 @@ class App(ttk.Frame):
         if not chosen:
             return
         parent = Path(chosen[0]).parent
-        folder, number = parent / "synthetic_ct", 2
+        folder, number = parent / name, 2
         while folder.exists():
-            folder, number = parent / f"synthetic_ct_{number}", number + 1
-        self._launch([str(TO_DICOM), *chosen, "-o", str(folder)], folder,
-                     folder.with_name(f"{folder.name}_check.png"), "Making the synthetic CT...")
+            folder, number = parent / f"{name}_{number}", number + 1
+        self._launch([str(script), *chosen, "-o", str(folder)], folder,
+                     parent / check.format(folder.name), status)
 
     def _launch(self, arguments: list[str], output: Path, check: Path, status: str) -> None:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
         self.result, self.check, self.cancelled = output, check, False
-        self.qc_image = self.qc_photo = None
-        self.qc.configure(image="", text="Running...")
+        for label in self.images:
+            self.images[label] = [None, None]
+            label.configure(image="", text="Running...")
         self.tabs.select(0)
         self._set_running(True)
         self.status.set(status)
@@ -438,7 +463,7 @@ class App(ttk.Frame):
         self._update_reuse()
         if self.cancelled:
             self.status.set("Cancelled.")
-            self.qc.configure(text="Cancelled.")
+            self._clear_images("Cancelled.")
         elif code == 0:
             log = self.log.get("1.0", "end")
             self.status.set("Done. Read the notes in the Progress tab, then check the outlines."
@@ -447,9 +472,12 @@ class App(ttk.Frame):
             if (self.result / "report.json").is_file():  # the 3D view needs the models
                 self.view_button.configure(state="normal")
             self.open_button.configure(state="normal")
-            self._load_qc(self.check)
+            self._clear_images("Not part of this run.")
+            if (self.result / "xray" / "xray_check.png").is_file() and "Making X-rays" in log:
+                self._load(self.xrays, self.result / "xray" / "xray_check.png")
+            self._load(self.xrays if self.check.name == "xray_check.png" else self.qc, self.check)
         else:
-            self.qc.configure(text="No result.")
+            self._clear_images("No result.")
             text = self.log.get("1.0", "end")
             self.status.set("Failed. See the Progress tab.")
             messagebox.showerror("spine2stl", self._explain(text))
@@ -466,8 +494,8 @@ class App(ttk.Frame):
         return "Something went wrong. The last lines in the Progress tab show the cause."
 
     def _set_running(self, running: bool) -> None:
-        for button in (self.run_button, self.convert_button, self.folder_button,
-                       self.file_button):
+        for button in (self.run_button, self.convert_button, self.xray_button,
+                       self.folder_button, self.file_button):
             button.configure(state="disabled" if running else "normal")
         self.cancel_button.configure(state="normal" if running else "disabled")
         if running:
@@ -479,28 +507,34 @@ class App(ttk.Frame):
             self.busy.configure(value=0)
 
     # ----------------------------------------------------------- results ---
-    def _load_qc(self, path: Path) -> None:
+    def _clear_images(self, text: str) -> None:
+        for label in self.images:
+            label.configure(text=text)
+
+    def _load(self, label: tk.Label, path: Path) -> None:
+        """Show an image in its tab, and bring that tab to the front."""
         try:
             from PIL import Image
             with Image.open(path) as image:
-                self.qc_image = image.convert("RGB")
+                self.images[label][0] = image.convert("RGB")
         except (ImportError, OSError) as error:
-            self.qc.configure(text=f"Cannot show the image: {error}\nOpen {path} instead.")
+            label.configure(text=f"Cannot show the image: {error}\nOpen {path} instead.")
             return
-        self.tabs.select(1)
+        self.tabs.select(label)
         self.update_idletasks()
-        self._draw_qc()
+        self._draw(label)
 
-    def _draw_qc(self) -> None:
-        width, height = self.qc.winfo_width(), self.qc.winfo_height()
-        if self.qc_image is None or min(width, height) < 50:
+    def _draw(self, label: tk.Label) -> None:
+        picture = self.images[label][0]
+        width, height = label.winfo_width(), label.winfo_height()
+        if picture is None or min(width, height) < 50:
             return
         from PIL import ImageTk
         # A few pixels smaller than the label, so drawing never makes the label grow.
-        scale = min((width - 8) / self.qc_image.width, (height - 8) / self.qc_image.height)
-        size = [max(1, int(v * scale)) for v in self.qc_image.size]
-        self.qc_photo = ImageTk.PhotoImage(self.qc_image.resize(size), master=self.root)
-        self.qc.configure(image=self.qc_photo, text="")
+        scale = min((width - 8) / picture.width, (height - 8) / picture.height)
+        size = [max(1, int(v * scale)) for v in picture.size]
+        self.images[label][1] = ImageTk.PhotoImage(picture.resize(size), master=self.root)
+        label.configure(image=self.images[label][1], text="")
 
     def view(self) -> None:
         """Open the 3D view in its own process, so it cannot block this window."""
@@ -582,7 +616,8 @@ def show_3d(folder: Path, screenshot: Path | None = None) -> None:
         if level == "base":
             colour = (0.67, 0.67, 0.67)
         else:  # same colours as qc.png
-            colour = colorsys.hsv_to_rgb((LEVELS.index(level) * 0.381966) % 1.0, 0.55, 0.95)
+            hue = (LEVELS + PELVIS).index(level) * 0.381966 % 1.0
+            colour = colorsys.hsv_to_rgb(hue, 0.55, 0.95)
         actor.GetProperty().SetColor(*colour)
         renderer.AddActor(actor)
     window = vtk.vtkRenderWindow()

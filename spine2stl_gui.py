@@ -23,6 +23,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 SCRIPT = Path(__file__).resolve().with_name("spine2stl.py")
+TO_DICOM = SCRIPT.with_name("stl2dicom.py")
 TEMP_PREFIX = "_tmp_spine2stl_"  # same as in spine2stl.py
 # Not imported from spine2stl.py: the window must open, and explain, if a package is missing.
 LEVELS = ([f"C{i}" for i in range(1, 8)] + [f"T{i}" for i in range(1, 13)]
@@ -118,6 +119,7 @@ class App(ttk.Frame):
         self.scan_id = 0               # ignores answers about a previously chosen folder
         self.cancelled = False
         self.result: Path | None = None
+        self.check: Path | None = None  # the image to show when the run finishes
         self.series: dict[str, str] = {}
         self.qc_image = self.qc_photo = None
 
@@ -129,6 +131,7 @@ class App(ttk.Frame):
         self.device = tk.StringVar(value=next(iter(DEVICES)))
         self.fused = tk.BooleanVar()
         self.base = tk.StringVar(value=next(iter(BASES)))
+        self.dicom = tk.BooleanVar()
         self.fast = tk.BooleanVar()
         self.reuse = tk.BooleanVar()
         self.base_cells: dict[str, list] = {}
@@ -201,6 +204,8 @@ class App(ttk.Frame):
         self.reuse_check = ttk.Checkbutton(
             box, text="Reuse the AI result in this folder (much faster)", variable=self.reuse)
         self.reuse_check.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(box, text="Also make a synthetic CT (DICOM) of the models",
+                        variable=self.dicom).grid(row=2, column=0, columnspan=2, sticky="w")
         box.columnconfigure(0, weight=1)
 
         box = ttk.LabelFrame(side, text="Settings (defaults are fine)", padding=8)
@@ -223,6 +228,9 @@ class App(ttk.Frame):
         self.run_button.pack(side="left", fill="x", expand=True)
         self.cancel_button = ttk.Button(row, text="Cancel", command=self.cancel, state="disabled")
         self.cancel_button.pack(side="left", padx=(6, 0))
+        self.convert_button = ttk.Button(side, text="Turn existing STL files into DICOM...",
+                                         command=self.convert)
+        self.convert_button.pack(fill="x", pady=(6, 0))
         ttk.Label(side, text="Education and simulation only. Not for clinical use.",
                   foreground="#a03020").pack(anchor="w", pady=(8, 0))
 
@@ -363,7 +371,7 @@ class App(ttk.Frame):
         if kind := BASES[self.base.get()]:
             arguments += ["--base", kind]
         for flag, variable in (("--fused", self.fused), ("--fast", self.fast),
-                               ("--reuse", self.reuse)):
+                               ("--reuse", self.reuse), ("--dicom", self.dicom)):
             if variable.get():
                 arguments.append(flag)
         return arguments
@@ -381,15 +389,34 @@ class App(ttk.Frame):
                 "spine2stl", "This folder already holds results. Files with the same name will "
                 "be replaced, and models of other levels will stay.\n\nContinue?"):
             return
+        self._launch(arguments, output, output / "qc.png",
+                     "Working... this can take several minutes without a GPU.")
+
+    def convert(self) -> None:
+        """STL files that already exist -> a synthetic CT in a new folder next to them."""
+        if self.process:
+            return
+        chosen = filedialog.askopenfilenames(
+            title="STL files that belong together", filetypes=[("STL models", "*.stl *.STL")])
+        if not chosen:
+            return
+        parent = Path(chosen[0]).parent
+        folder, number = parent / "synthetic_ct", 2
+        while folder.exists():
+            folder, number = parent / f"synthetic_ct_{number}", number + 1
+        self._launch([str(TO_DICOM), *chosen, "-o", str(folder)], folder,
+                     folder.with_name(f"{folder.name}_check.png"), "Making the synthetic CT...")
+
+    def _launch(self, arguments: list[str], output: Path, check: Path, status: str) -> None:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-        self.result, self.cancelled = output, False
+        self.result, self.check, self.cancelled = output, check, False
         self.qc_image = self.qc_photo = None
         self.qc.configure(image="", text="Running...")
         self.tabs.select(0)
         self._set_running(True)
-        self.status.set("Working... this can take several minutes without a GPU.")
+        self.status.set(status)
         self.process = start(arguments)
         threading.Thread(target=self._follow, args=(self.process,), daemon=True).start()
 
@@ -416,10 +443,11 @@ class App(ttk.Frame):
             log = self.log.get("1.0", "end")
             self.status.set("Done. Read the notes in the Progress tab, then check the outlines."
                             if "NOTE:" in log or "SEPARATE PIECES" in log
-                            else "Done. Check the outlines before you print.")
-            self.view_button.configure(state="normal")
+                            else "Done. Check the outlines before you print or share.")
+            if (self.result / "report.json").is_file():  # the 3D view needs the models
+                self.view_button.configure(state="normal")
             self.open_button.configure(state="normal")
-            self._load_qc(self.result / "qc.png")
+            self._load_qc(self.check)
         else:
             self.qc.configure(text="No result.")
             text = self.log.get("1.0", "end")
@@ -438,7 +466,8 @@ class App(ttk.Frame):
         return "Something went wrong. The last lines in the Progress tab show the cause."
 
     def _set_running(self, running: bool) -> None:
-        for button in (self.run_button, self.folder_button, self.file_button):
+        for button in (self.run_button, self.convert_button, self.folder_button,
+                       self.file_button):
             button.configure(state="disabled" if running else "normal")
         self.cancel_button.configure(state="normal" if running else "disabled")
         if running:

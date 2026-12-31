@@ -81,6 +81,25 @@ python stl2dicom.py L4.stl L5.stl -o synthetic_ct
 - **Sharing:** the shape still comes from the source scan, so its licence and approvals apply to the STL and to the DICOM alike.
 - An STL with holes in its surface is refused, because its inside is unknown.
 
+## Turn scans with masks into a shareable archive
+If a CT already comes with vertebra masks, `mask2archive.py` skips the AI and writes DICOM
+slices plus one STL per vertebra:
+
+```
+python mask2archive.py dataset_folder --list
+python mask2archive.py dataset_folder -o archive --cases sub-verse582
+```
+
+Every case is checked: the slices keep the original grey values, and the models must lie on
+the masks.
+
+It reads the folder layout and label numbers of the public
+[VerSe](https://github.com/anjany/verse) dataset, and nothing else yet. VerSe is licensed
+CC BY-SA 4.0. Its credit, citations and licence are written into the output: keep
+`LICENCE_AND_CREDIT.txt` with the files, and pass adapted versions on under the same licence.
+Do not use the script for scans from another source, and do not commit the output to this
+repository.
+
 ## If the result looks wrong
 
 | Problem | Try |

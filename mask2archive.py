@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""verse2archive: VerSe cases (NIfTI scan + vertebra mask) -> DICOM slices and STL models.
+"""mask2archive: CT scans with vertebra masks (NIfTI) -> DICOM slices and STL models.
 
-    python verse2archive.py dataset-verse20test -o archive --cases sub-verse500 sub-verse501
-    python verse2archive.py dataset-verse20test --list
+    python mask2archive.py dataset_folder -o archive --cases sub-verse500 sub-verse501
+    python mask2archive.py dataset_folder --list
 
 The STL surfaces follow the supplied mask, without AI. Slices and models share the
 coordinates of the original scan (mm, LPS), and every case is checked for that.
 
-VerSe is licensed CC BY-SA 4.0: the output must keep the credit and the same licence,
-which is why both are written into the output folder and into every slice.
+Supported input: the folder layout and label numbers of the VerSe dataset, and nothing else
+yet. Its credit and licence (CC BY-SA 4.0) are written into the output folder and into every
+slice, so do not use this script for scans from another source.
 
 FOR EDUCATION AND SIMULATION ONLY. Not a medical device. Not for diagnosis,
 surgical planning or intraoperative use.
@@ -34,6 +35,7 @@ NAMES = ({i: f"C{i}" for i in range(1, 8)} | {i + 7: f"T{i}" for i in range(1, 1
          | {i + 19: f"L{i}" for i in range(1, 7)} | {28: "T13"})
 MASK_SUFFIX = "_seg-vert_msk.nii.gz"
 MAX_ERROR_MM = 1.0   # 95th percentile distance from the STL surface to the mask surface
+UID_SEED = "verse2archive"  # do not change: it keeps the identifiers of files already made
 SOURCE = "https://github.com/anjany/verse"
 LICENCE = "https://creativecommons.org/licenses/by-sa/4.0/"
 CREDIT = f"""\
@@ -80,12 +82,12 @@ def read_mask(path: Path) -> sitk.Image:
 
 
 def find_cases(root: Path) -> dict[str, tuple[Path, Path]]:
-    """Name -> (scan, mask), for the folder layout of the restructured VerSe release."""
+    """Name -> (scan, mask). The layout is that of the restructured VerSe release."""
     masks = {p.name.removesuffix(MASK_SUFFIX): p for p in root.rglob(f"*{MASK_SUFFIX}")}
     scans = {p.name.removesuffix("_ct.nii.gz"): p for p in root.rglob("*_ct.nii.gz")}
     cases = {name: (scans[name], masks[name]) for name in sorted(masks) if name in scans}
     if not cases:
-        raise UserError(f"No VerSe cases (*_ct.nii.gz with *{MASK_SUFFIX}) in {root}")
+        raise UserError(f"No cases (*_ct.nii.gz with *{MASK_SUFFIX}) in {root}")
     return cases
 
 
@@ -98,7 +100,7 @@ def write_dicom(ct: sitk.Image, folder: Path, case: str, scanner: dict) -> None:
     from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
     def uid(*parts: object) -> str:  # the same case always gets the same identifiers
-        return generate_uid(entropy_srcs=["verse2archive", case, *map(str, parts)])
+        return generate_uid(entropy_srcs=[UID_SEED, case, *map(str, parts)])
 
     folder.mkdir(parents=True)
     ct = sitk.DICOMOrient(ct, "LPS")
@@ -266,9 +268,9 @@ def convert(case: str, scan: Path, mask: Path, out: Path, cfg: Settings) -> dict
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="VerSe cases to DICOM and STL. Education only.")
-    p.add_argument("input", type=Path, help="unpacked VerSe folder")
-    p.add_argument("-o", "--output", type=Path, default=Path("verse_archive"))
+    p = argparse.ArgumentParser(description="CT scans with vertebra masks to DICOM and STL. Education only.")
+    p.add_argument("input", type=Path, help="unpacked dataset folder (VerSe layout)")
+    p.add_argument("-o", "--output", type=Path, default=Path("archive"))
     p.add_argument("--cases", nargs="+", help="names or parts of names; default: all")
     p.add_argument("--list", action="store_true", help="show the cases and their levels, then stop")
     a = p.parse_args(argv)

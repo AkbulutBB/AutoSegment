@@ -24,7 +24,7 @@ pip install -r requirements.txt
 python spine2stl_gui.py
 ```
 
-Choose the scan, the series and the vertebrae, then press **Create models**. When it finishes, the CT with outlines opens for checking, and **View in 3D** shows the models. Keep `spine2stl_gui.py` and `spine2stl.py` in the same folder. On Linux, Tk may need installing first (`sudo apt install python3-tk`).
+Choose the scan, the series and the vertebrae, then press **Create models**. When it finishes, the CT with outlines opens for checking, and **View in 3D** shows the models. Keep `spine2stl_gui.py`, `spine2stl.py` and `stl2dicom.py` in the same folder. On Linux, Tk may need installing first (`sudo apt install python3-tk`).
 
 ## Use the command line
 
@@ -34,6 +34,7 @@ python spine2stl.py my_dicom_folder -o out --levels L3-S --fused
 python spine2stl.py my_dicom_folder -o out --levels L1-L5 --reuse --threshold 120
 python spine2stl.py my_dicom_folder -o out --levels L1-S --base slide
 python spine2stl.py my_dicom_folder -o out --levels T1-S --base board
+python spine2stl.py my_dicom_folder -o out --levels L1-L5 --dicom
 ```
 
 The first run downloads the AI model. `--reuse` skips the AI step, so trying other settings is quick.
@@ -43,6 +44,7 @@ The first run downloads the AI model. `--reuse` skips the AI step, so trying oth
 | `L1.stl`, `L2.stl`, ... | One vertebra each, in mm, sharing one coordinate system |
 | `spine_fused.stl` | One piece joined through the discs (`--fused`) |
 | `spine_slide_base.stl`, `spine_board_base.stl` | The fused piece on a base (`--base`), lying flat. `base.stl` is the last base alone, in the coordinates of the vertebrae |
+| `synthetic_ct/`, `synthetic_ct_check.png` | DICOM slices made from the models (`--dicom`), and an image to check them |
 | `qc.png` | CT with outlines. **Check this before printing.** |
 | `preview.glb` | Coloured 3D view |
 | `labels.nii.gz`, `report.json` | Label map, centroids and sizes, for other software. C1=1 ... C7=7, T1=8 ... T12=19, L1=20 ... L5=24, S=25 |
@@ -63,12 +65,30 @@ Change the sizes in the window, or with `--slot-width`, `--slot-height`, `--slot
 - The log gives the full size of the model. A long spine may not fit the printer in one piece.
 - A part that touches neither the base nor its neighbours, such as a loose arch, is named in the log and saved in `spine_..._base_loose_parts.stl`.
 
+## Turn STL files into a synthetic CT (DICOM)
+
+This makes a DICOM slice series from the models, in the same coordinates, so both can be shared and opened together. Tick **Also make a synthetic CT** before a run, press **Turn existing STL files into DICOM...**, or use the command line:
+
+```
+python stl2dicom.py out -o synthetic_ct              (the vertebrae in a results folder)
+python stl2dicom.py L4.stl L5.stl -o synthetic_ct
+```
+
+- **It is a phantom, not the original scan.** An STL holds only a surface. The densities are invented: a 1.5 mm cortical shell of 800 HU, 200 HU inside it, 40 HU around the bone, and a little noise. There are no discs, vessels or nerves. Change this with `--cortical`, `--cancellous`, `--tissue`, `--shell` and `--noise`, and the slice distance with `--voxel` (0.6 mm).
+- **Thresholding:** the STL surface lies halfway between bone and soft tissue, at about 420 HU. A lower threshold, such as the 150 HU used for real scans, gives a model that is slightly larger, by about 0.3 mm.
+- **Coordinates** are LPS, as written by this tool and by 3D Slicer. For STL files in RAS, add `--ras`. STL files have no units and are read as millimetres.
+- **Marking:** the patient name, study, series and comments of every slice say that it is synthetic. File names are not copied into the DICOM, except levels such as `L4`.
+- **Sharing:** the shape still comes from the source scan, so its licence and approvals apply to the STL and to the DICOM alike.
+- An STL with holes in its surface is refused, because its inside is unknown.
+
 ## Turn scans with masks into a shareable archive
 If a CT already comes with vertebra masks, `mask2archive.py` skips the AI and writes DICOM
 slices plus one STL per vertebra:
 
-    python mask2archive.py dataset_folder --list
-    python mask2archive.py dataset_folder -o archive --cases sub-verse582
+```
+python mask2archive.py dataset_folder --list
+python mask2archive.py dataset_folder -o archive --cases sub-verse582
+```
 
 Every case is checked: the slices keep the original grey values, and the models must lie on
 the masks.

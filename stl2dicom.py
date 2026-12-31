@@ -29,7 +29,7 @@ AIR = -1000.0
 PREFIX = "SYNTHETIC_"      # of the slice files; only these are replaced on a second run
 SUBROWS = 3                # sample rows per voxel in Y and in Z; X is exact
 MAX_VOXELS = 600_000_000   # about 1.2 GB of DICOM files
-LEVEL_NAME = re.compile(r"C[1-7]|T[1-9]|T1[0-2]|L[1-5]|S")
+LEVEL_NAME = re.compile(r"C[1-7]|T[1-9]|T1[0-2]|L[1-5]|S|Ilium_left|Ilium_right")
 
 
 class ModelError(Exception):
@@ -59,8 +59,8 @@ class Phantom:
 def find_models(inputs: list[Path]) -> list[Path]:
     """STL files from files and folders.
 
-    A folder with L1.stl etc. gives only the vertebrae, because it may also hold the fused
-    spine and models on a base, which repeat them.
+    A folder with L1.stl etc. gives only the vertebrae and the pelvis, because it may also hold
+    the fused spine and models on a base, which repeat them.
     """
     files: list[Path] = []
     for path in inputs:
@@ -75,8 +75,9 @@ def find_models(inputs: list[Path]) -> list[Path]:
         raise ModelError("No STL files were found.")
     def order(path: Path) -> tuple:  # C, T, L, S happen not to be alphabetical
         name = path.stem
-        return ((0, "CTLS".index(name[0]), int(name[1:] or 0)) if LEVEL_NAME.fullmatch(name)
-                else (1, 0, 0))
+        if not LEVEL_NAME.fullmatch(name):
+            return (1, 0, 0)
+        return (0, "CTLSI".index(name[0]), 0 if name[0] in "SI" else int(name[1:]))
     return sorted(dict.fromkeys(files), key=order)
 
 

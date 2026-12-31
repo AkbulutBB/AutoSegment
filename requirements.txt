@@ -9,3 +9,4 @@ matplotlib>=3.8
 numpy
 vtk>=9.3
 Pillow>=10
+gvxr>=2.1; sys_platform != "darwin"
